@@ -96,16 +96,39 @@ namespace LME.Uaflix
 
             try
             {
-                var items = JsonSerializer.Deserialize<List<UaflixApiEpisodeItem>>(json);
-                _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): parsed array, count={items?.Count ?? 0}");
-                return items ?? new List<UaflixApiEpisodeItem>();
-            }
-            catch (Exception ex)
-            {
-                try
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
                 {
-                    using var doc = JsonDocument.Parse(json);
-                    if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("items", out var itemsEl))
+                    if (doc.RootElement.TryGetProperty("seasons", out _))
+                    {
+                        var response = JsonSerializer.Deserialize<UaflixApiEpisodesResponse>(json);
+                        var flattened = new List<UaflixApiEpisodeItem>();
+
+                        if (response?.seasons != null)
+                        {
+                            foreach (var season in response.seasons)
+                            {
+                                if (season?.episodes == null)
+                                    continue;
+
+                                foreach (var ep in season.episodes)
+                                {
+                                    if (ep == null)
+                                        continue;
+
+                                    if (!ep.season.HasValue && season.number.HasValue)
+                                        ep.season = season.number;
+
+                                    flattened.Add(ep);
+                                }
+                            }
+                        }
+
+                        _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): parsed seasons={response?.seasons?.Count ?? 0}, episodes={flattened.Count}");
+                        return flattened;
+                    }
+
+                    if (doc.RootElement.TryGetProperty("items", out var itemsEl))
                     {
                         var items = JsonSerializer.Deserialize<List<UaflixApiEpisodeItem>>(itemsEl.GetRawText())
                             ?? new List<UaflixApiEpisodeItem>();
@@ -114,15 +137,27 @@ namespace LME.Uaflix
                     }
 
                     string snippet = json.Length > 400 ? json.Substring(0, 400) : json;
-                    _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): unexpected JSON shape ({doc.RootElement.ValueKind}): {snippet}");
+                    _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): unexpected JSON object shape: {snippet}");
+                    return new List<UaflixApiEpisodeItem>();
                 }
-                catch (Exception innerEx)
+
+                if (doc.RootElement.ValueKind == JsonValueKind.Array)
                 {
-                    string snippet = json.Length > 400 ? json.Substring(0, 400) : json;
-                    _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): parse error: {ex.Message} / {innerEx.Message} | body={snippet}");
+                    var items = JsonSerializer.Deserialize<List<UaflixApiEpisodeItem>>(json);
+                    _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): parsed array, count={items?.Count ?? 0}");
+                    return items ?? new List<UaflixApiEpisodeItem>();
                 }
-                return new List<UaflixApiEpisodeItem>();
+
+                string rawSnippet = json.Length > 400 ? json.Substring(0, 400) : json;
+                _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): unexpected JSON shape ({doc.RootElement.ValueKind}): {rawSnippet}");
             }
+            catch (Exception ex)
+            {
+                string snippet = json.Length > 400 ? json.Substring(0, 400) : json;
+                _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): parse error: {ex.Message} | body={snippet}");
+            }
+
+            return new List<UaflixApiEpisodeItem>();
         }
 
         public async Task<UaflixApiPlaybackResponse> GetPlaybackAsync(long id, int? season = null, int? episode = null)
@@ -164,7 +199,9 @@ namespace LME.Uaflix
 
                 string label = !string.IsNullOrWhiteSpace(sub.label)
                     ? sub.label
-                    : (!string.IsNullOrWhiteSpace(sub.lang) ? sub.lang : "Subtitles");
+                    : (!string.IsNullOrWhiteSpace(sub.language)
+                        ? sub.language
+                        : (!string.IsNullOrWhiteSpace(sub.lang) ? sub.lang : "Subtitles"));
 
                 tpl.Append(label, sub.url);
                 added = true;

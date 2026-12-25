@@ -26,12 +26,29 @@ namespace LME.Uaflix.Models
         public string badge { get; set; }
     }
 
+    public sealed class UaflixApiEpisodesResponse
+    {
+        public long? series_id { get; set; }
+        public List<UaflixApiSeasonItem> seasons { get; set; }
+    }
+
+    public sealed class UaflixApiSeasonItem
+    {
+        public int? number { get; set; }
+        public List<UaflixApiEpisodeItem> episodes { get; set; }
+    }
+
     public sealed class UaflixApiEpisodeItem
     {
         public long? id { get; set; }
         public int? season { get; set; }
+        public int? number { get; set; }
         public int? episode { get; set; }
+        public string name { get; set; }
         public string title { get; set; }
+        public string poster_url { get; set; }
+        public string premiere { get; set; }
+        public bool? has_playback { get; set; }
         public UaflixApiPlace place { get; set; }
     }
 
@@ -65,7 +82,9 @@ namespace LME.Uaflix.Models
     public sealed class UaflixApiSubtitle
     {
         public string url { get; set; }
+        public string language { get; set; }
         public string lang { get; set; }
         public string label { get; set; }
+        public string format { get; set; }
     }
 }

@@ -77,7 +77,12 @@ namespace LME.Uaflix.Controllers
 
                 var playback = await client.GetPlaybackAsync(playbackId, qSeason, qEpisode);
                 if (playback == null || string.Equals(playback.mode, "unavailable", StringComparison.OrdinalIgnoreCase))
+                {
+                    OnLog($"[lme_uaflix] Playback unavailable for id={playbackId} s={qSeason} e={qEpisode} mode='{playback?.mode}' reason='{playback?.reason}'");
                     return OnError("lme_uaflix", gbcache: false, refresh_proxy: true);
+                }
+
+                OnLog($"[lme_uaflix] Playback ok for id={playbackId} s={qSeason} e={qEpisode} mode='{playback.mode}' hasStream={!string.IsNullOrWhiteSpace(playback.stream?.url)} hasPage={!string.IsNullOrWhiteSpace(playback.page?.url)}");
 
                 var subs = UaflixV1Client.MapSubtitles(playback.subtitles);
 
@@ -196,17 +201,30 @@ namespace LME.Uaflix.Controllers
             // Серіал: завантаження /episodes та автовизначення Моделей A / B / C
             var episodes = await client.GetEpisodesAsync(selectedId);
             if (episodes == null || episodes.Count == 0)
+            {
+                OnLog($"[lme_uaflix] No episodes returned for selectedId={selectedId}");
                 return OnError("lme_uaflix", refresh_proxy: true);
+            }
 
-            var normalizedEpisodes = episodes
+            var playableEpisodes = episodes
+                .Where(ep => ep != null && ep.has_playback != false)
+                .ToList();
+
+            var normalizedEpisodes = playableEpisodes
                 .Select(ep => new
                 {
                     EpisodeId = ep.id ?? selectedId,
                     Season = ep.place?.season ?? ep.season ?? 1,
-                    Episode = ep.place?.episode ?? ep.episode ?? 1,
-                    Title = ep.title
+                    Episode = ep.place?.episode ?? ep.number ?? ep.episode ?? 1,
+                    Title = !string.IsNullOrWhiteSpace(ep.name) ? ep.name : ep.title
                 })
                 .ToList();
+
+            if (normalizedEpisodes.Count == 0)
+            {
+                OnLog($"[lme_uaflix] All {episodes.Count} episodes for selectedId={selectedId} have has_playback=false");
+                return OnError("lme_uaflix", refresh_proxy: true);
+            }
 
             bool isModelB = normalizedEpisodes.All(ep => ep.EpisodeId == selectedId);
 
@@ -215,6 +233,8 @@ namespace LME.Uaflix.Controllers
                 .Distinct()
                 .OrderBy(sn => sn)
                 .ToList();
+
+            OnLog($"[lme_uaflix] Series selectedId={selectedId}: total={episodes.Count}, playable={normalizedEpisodes.Count}, seasons=[{string.Join(",", seasons)}], isModelB={isModelB}, requestedSeason={s}");
 
             if (s == -1)
             {
