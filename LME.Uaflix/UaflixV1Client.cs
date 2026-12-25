@@ -89,20 +89,37 @@ namespace LME.Uaflix
             string url = $"{BaseUrl}/titles/{seriesId}/episodes";
             string json = await GetJsonAsync(url, $"episodes:{seriesId}", 15);
             if (string.IsNullOrWhiteSpace(json))
+            {
+                _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): empty response from {url}");
                 return new List<UaflixApiEpisodeItem>();
+            }
 
             try
             {
                 var items = JsonSerializer.Deserialize<List<UaflixApiEpisodeItem>>(json);
+                _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): parsed array, count={items?.Count ?? 0}");
                 return items ?? new List<UaflixApiEpisodeItem>();
             }
-            catch
+            catch (Exception ex)
             {
-                using var doc = JsonDocument.Parse(json);
-                if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("items", out var itemsEl))
+                try
                 {
-                    return JsonSerializer.Deserialize<List<UaflixApiEpisodeItem>>(itemsEl.GetRawText())
-                        ?? new List<UaflixApiEpisodeItem>();
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("items", out var itemsEl))
+                    {
+                        var items = JsonSerializer.Deserialize<List<UaflixApiEpisodeItem>>(itemsEl.GetRawText())
+                            ?? new List<UaflixApiEpisodeItem>();
+                        _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): parsed object.items, count={items.Count}");
+                        return items;
+                    }
+
+                    string snippet = json.Length > 400 ? json.Substring(0, 400) : json;
+                    _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): unexpected JSON shape ({doc.RootElement.ValueKind}): {snippet}");
+                }
+                catch (Exception innerEx)
+                {
+                    string snippet = json.Length > 400 ? json.Substring(0, 400) : json;
+                    _onLog?.Invoke($"[lme_uaflix] GetEpisodesAsync({seriesId}): parse error: {ex.Message} / {innerEx.Message} | body={snippet}");
                 }
                 return new List<UaflixApiEpisodeItem>();
             }
@@ -189,10 +206,13 @@ namespace LME.Uaflix
             string content = null;
             if (_httpHydra != null)
             {
+                _onLog?.Invoke($"[lme_uaflix] GET (hydra): {url}");
                 content = await _httpHydra.Get(url, newheaders: headers, statusCodeOK: false);
+                _onLog?.Invoke($"[lme_uaflix] GET (hydra) done: {url} | len={content?.Length ?? 0}");
             }
             else
             {
+                _onLog?.Invoke($"[lme_uaflix] GET (base): {url}");
                 var resp = await Http.BaseGet(_init.cors(url),
                     headers: headers,
                     timeoutSeconds: 15,
@@ -202,7 +222,7 @@ namespace LME.Uaflix
                 if (resp.response?.StatusCode == HttpStatusCode.OK)
                     content = resp.content;
                 else if (resp.response != null)
-                    _onLog?.Invoke($"lme_uaflix v1: HTTP {(int)resp.response.StatusCode} for {url}");
+                    _onLog?.Invoke($"[lme_uaflix] HTTP {(int)resp.response.StatusCode} for {url}");
             }
 
             if (!string.IsNullOrWhiteSpace(content) && _hybridCache != null)

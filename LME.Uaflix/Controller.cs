@@ -51,6 +51,8 @@ namespace LME.Uaflix.Controllers
             var client = new UaflixV1Client(init, hybridCache, OnLog, proxyManager, httpHydra);
             bool isSeries = serial == 1;
 
+            OnLog($"[lme_uaflix] Index: title='{title}' orig='{original_title}' year={year} serial={serial} href='{href}' s={s} e={e} play={play} pb='{Request.Query["playback_id"]}'");
+
             if (checksearch)
             {
                 if (!StreamHelper.IsCheckOnlineSearchEnabled())
@@ -131,11 +133,15 @@ namespace LME.Uaflix.Controllers
                     .ToList();
 
                 if (candidates.Count == 0)
+                {
+                    OnLog($"[lme_uaflix] Search returned 0 candidates for title='{title}' orig='{original_title}' year={year} isSeries={isSeries}");
                     return OnError("lme_uaflix", refresh_proxy: true);
+                }
 
                 if (candidates.Count == 1)
                 {
                     selectedId = candidates[0].id;
+                    OnLog($"[lme_uaflix] Single match selectedId={selectedId} name='{candidates[0].name}'");
                 }
                 else
                 {
