@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -131,20 +132,25 @@ namespace LME.Uaflix
             return JsonSerializer.Deserialize<UaflixApiPlaybackResponse>(json);
         }
 
-        public static List<SubtitleTpl> MapSubtitles(List<UaflixApiSubtitle> subtitles)
+        public static SubtitleTpl MapSubtitles(List<UaflixApiSubtitle> subtitles)
         {
             if (subtitles == null || subtitles.Count == 0)
                 return null;
 
-            return subtitles
-                .Where(s => s != null && !string.IsNullOrWhiteSpace(s.url))
-                .Select(s => new SubtitleTpl
+            var first = subtitles.FirstOrDefault(s => s != null && !string.IsNullOrWhiteSpace(s.url));
+            if (first == null)
+                return null;
+
+            return new SubtitleTpl
+            {
+                append = new List<(string label, string url)>
                 {
-                    url = s.url,
-                    label = !string.IsNullOrWhiteSpace(s.label) ? s.label : (s.lang ?? "Subtitles")
-                })
-                .ToList();
+                    (!string.IsNullOrWhiteSpace(first.label) ? first.label : (first.lang ?? "Subtitles"), first.url)
+                }
+            };
         }
+
+        private static readonly ConcurrentDictionary<string, Task<string>> InFlightRequests = new();
 
         private async Task<string> GetJsonAsync(string url, string keySuffix, int ttlMinutes)
         {
@@ -152,41 +158,51 @@ namespace LME.Uaflix
             if (_hybridCache != null && _hybridCache.TryGetValue(memKey, out string cached) && !string.IsNullOrWhiteSpace(cached))
                 return cached;
 
-            return await SingleFlightCache.GetOrCreateAsync<string>(memKey, _hybridCache, async _ =>
+            var task = InFlightRequests.GetOrAdd(memKey, _ => FetchAndCacheJsonAsync(url, memKey, ttlMinutes));
+            try
             {
-                if (_hybridCache != null && _hybridCache.TryGetValue(memKey, out string hit) && !string.IsNullOrWhiteSpace(hit))
-                    return hit;
+                return await task;
+            }
+            finally
+            {
+                InFlightRequests.TryRemove(memKey, out _);
+            }
+        }
 
-                var headers = new List<HeadersModel>
-                {
-                    new HeadersModel("User-Agent", "Mozilla/5.0"),
-                    new HeadersModel("Accept", "application/json")
-                };
+        private async Task<string> FetchAndCacheJsonAsync(string url, string memKey, int ttlMinutes)
+        {
+            if (_hybridCache != null && _hybridCache.TryGetValue(memKey, out string hit) && !string.IsNullOrWhiteSpace(hit))
+                return hit;
 
-                string content = null;
-                if (_httpHydra != null)
-                {
-                    content = await _httpHydra.Get(url, newheaders: headers, statusCodeOK: false);
-                }
-                else
-                {
-                    var resp = await Http.BaseGet(_init.cors(url),
-                        headers: headers,
-                        timeoutSeconds: 15,
-                        proxy: _proxyManager?.Get(),
-                        statusCodeOK: false);
+            var headers = new List<HeadersModel>
+            {
+                new HeadersModel("User-Agent", "Mozilla/5.0"),
+                new HeadersModel("Accept", "application/json")
+            };
 
-                    if (resp.response?.StatusCode == HttpStatusCode.OK)
-                        content = resp.content;
-                    else if (resp.response != null)
-                        _onLog?.Invoke($"lme_uaflix v1: HTTP {(int)resp.response.StatusCode} for {url}");
-                }
+            string content = null;
+            if (_httpHydra != null)
+            {
+                content = await _httpHydra.Get(url, newheaders: headers, statusCodeOK: false);
+            }
+            else
+            {
+                var resp = await Http.BaseGet(_init.cors(url),
+                    headers: headers,
+                    timeoutSeconds: 15,
+                    proxy: _proxyManager?.Get(),
+                    statusCodeOK: false);
 
-                if (!string.IsNullOrWhiteSpace(content) && _hybridCache != null)
-                    _hybridCache.Set(memKey, content, CacheHelper.CacheTime(ttlMinutes));
+                if (resp.response?.StatusCode == HttpStatusCode.OK)
+                    content = resp.content;
+                else if (resp.response != null)
+                    _onLog?.Invoke($"lme_uaflix v1: HTTP {(int)resp.response.StatusCode} for {url}");
+            }
 
-                return content;
-            });
+            if (!string.IsNullOrWhiteSpace(content) && _hybridCache != null)
+                _hybridCache.Set(memKey, content, CacheHelper.CacheTime(ttlMinutes));
+
+            return content;
         }
     }
 }
