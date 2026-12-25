@@ -5,17 +5,26 @@ using Microsoft.Extensions.Caching.Memory;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace LME.Uaflix
 {
     public sealed class UaflixAuth
     {
+        public const string DefaultApiBaseUrl = "https://app.uafix.net" + "/v1";
+
         private static readonly ConcurrentDictionary<string, CookieContainer> CookieContainers = new();
         private static readonly ConcurrentDictionary<string, string> CookieHeaders = new();
+        private static readonly ConcurrentDictionary<string, (string accessToken, string refreshToken, DateTime expiresAtUtc)> TokenStore = new();
+        private static readonly SemaphoreSlim AuthFileLock = new(1, 1);
 
         private readonly UaflixSettings _init;
         private readonly IMemoryCache _memoryCache;
@@ -31,6 +40,358 @@ namespace LME.Uaflix
         }
 
         public bool CanUseCredentials => !string.IsNullOrWhiteSpace(_init?.login) && !string.IsNullOrWhiteSpace(_init?.passwd);
+
+        private string ApiBaseUrl => string.IsNullOrWhiteSpace(_init?.apihost)
+            ? DefaultApiBaseUrl
+            : _init.apihost.TrimEnd('/');
+
+        private string TokenKey => $"{ApiBaseUrl}|{_init?.installation_id ?? "default"}";
+
+        private string GetCacheKeyHash()
+        {
+            byte[] bytes = MD5.HashData(Encoding.UTF8.GetBytes(TokenKey));
+            return Convert.ToHexString(bytes).ToLowerInvariant();
+        }
+
+        private string InstallFilePath => Path.Combine("cache", $"lme_uaflix-{GetCacheKeyHash()}.install");
+
+        private string AuthFilePath => Path.Combine("cache", $"lme_uaflix-{GetCacheKeyHash()}.auth");
+
+        public string GetOrCreateInstallationId()
+        {
+            if (!string.IsNullOrWhiteSpace(_init?.installation_id))
+                return _init.installation_id;
+
+            string key = $"lme_uaflix:install_id:{ApiBaseUrl}";
+            if (_memoryCache != null && _memoryCache.TryGetValue(key, out string cached) && !string.IsNullOrWhiteSpace(cached))
+                return cached;
+
+            try
+            {
+                if (File.Exists(InstallFilePath))
+                {
+                    string fromFile = File.ReadAllText(InstallFilePath)?.Trim();
+                    if (!string.IsNullOrWhiteSpace(fromFile))
+                    {
+                        _memoryCache?.Set(key, fromFile, TimeSpan.FromDays(365));
+                        return fromFile;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _onLog?.Invoke($"[lme_uaflix] Auth: помилка читання {InstallFilePath} - {ex.Message}");
+            }
+
+            string generated = Guid.NewGuid().ToString("D");
+            try
+            {
+                Directory.CreateDirectory("cache");
+                File.WriteAllText(InstallFilePath, generated);
+            }
+            catch (Exception ex)
+            {
+                _onLog?.Invoke($"[lme_uaflix] Auth: помилка запису {InstallFilePath} - {ex.Message}");
+            }
+
+            _memoryCache?.Set(key, generated, TimeSpan.FromDays(365));
+            return generated;
+        }
+
+        public async ValueTask<string> GetAccessTokenAsync(bool forceRefresh = false)
+        {
+            if (TokenStore.TryGetValue(TokenKey, out var cached) && !string.IsNullOrWhiteSpace(cached.accessToken))
+            {
+                if (!forceRefresh && cached.expiresAtUtc > DateTime.UtcNow.AddMinutes(1))
+                    return cached.accessToken;
+
+                if (!string.IsNullOrWhiteSpace(cached.refreshToken))
+                {
+                    var refreshed = await RefreshTokenAsync(cached.refreshToken);
+                    if (!string.IsNullOrWhiteSpace(refreshed))
+                        return refreshed;
+                }
+            }
+
+            if (TryLoadTokensFromDisk(out var diskAccess, out var diskRefresh, out var diskExpires))
+            {
+                TokenStore[TokenKey] = (diskAccess, diskRefresh, diskExpires);
+                if (!forceRefresh && !string.IsNullOrWhiteSpace(diskAccess) && diskExpires > DateTime.UtcNow.AddMinutes(1))
+                    return diskAccess;
+
+                if (!string.IsNullOrWhiteSpace(diskRefresh))
+                {
+                    var refreshed = await RefreshTokenAsync(diskRefresh);
+                    if (!string.IsNullOrWhiteSpace(refreshed))
+                        return refreshed;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(_init?.access_token))
+            {
+                if (!forceRefresh)
+                    return _init.access_token;
+
+                if (!string.IsNullOrWhiteSpace(_init?.refresh_token))
+                {
+                    var refreshed = await RefreshTokenAsync(_init.refresh_token);
+                    if (!string.IsNullOrWhiteSpace(refreshed))
+                        return refreshed;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(_init?.refresh_token))
+                return await RefreshTokenAsync(_init.refresh_token);
+
+            return null;
+        }
+
+        public void SaveTokens(string accessToken, string refreshToken, int? expiresInSeconds = null)
+        {
+            if (string.IsNullOrWhiteSpace(accessToken))
+                return;
+
+            int ttl = expiresInSeconds.HasValue && expiresInSeconds.Value > 60
+                ? expiresInSeconds.Value
+                : 3600;
+
+            DateTime expiresAtUtc = DateTime.UtcNow.AddSeconds(ttl);
+            TokenStore[TokenKey] = (accessToken, refreshToken, expiresAtUtc);
+
+            if (_init != null)
+            {
+                _init.access_token = accessToken;
+                if (!string.IsNullOrWhiteSpace(refreshToken))
+                    _init.refresh_token = refreshToken;
+            }
+
+            SaveTokensToDisk(accessToken, refreshToken, expiresAtUtc);
+        }
+
+        private bool TryLoadTokensFromDisk(out string accessToken, out string refreshToken, out DateTime expiresAtUtc)
+        {
+            accessToken = null;
+            refreshToken = null;
+            expiresAtUtc = DateTime.MinValue;
+
+            try
+            {
+                if (!File.Exists(AuthFilePath))
+                    return false;
+
+                string json = File.ReadAllText(AuthFilePath);
+                if (string.IsNullOrWhiteSpace(json))
+                    return false;
+
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("access_token", out var at))
+                    accessToken = at.GetString();
+                if (root.TryGetProperty("refresh_token", out var rt))
+                    refreshToken = rt.GetString();
+                if (root.TryGetProperty("expires_at_utc", out var exp) && DateTime.TryParse(exp.GetString(), out var parsedExp))
+                    expiresAtUtc = parsedExp.ToUniversalTime();
+
+                return !string.IsNullOrWhiteSpace(accessToken) || !string.IsNullOrWhiteSpace(refreshToken);
+            }
+            catch (Exception ex)
+            {
+                _onLog?.Invoke($"[lme_uaflix] Auth: помилка читання {AuthFilePath} - {ex.Message}");
+                return false;
+            }
+        }
+
+        private void SaveTokensToDisk(string accessToken, string refreshToken, DateTime expiresAtUtc)
+        {
+            try
+            {
+                AuthFileLock.Wait();
+                Directory.CreateDirectory("cache");
+                string payload = JsonSerializer.Serialize(new
+                {
+                    access_token = accessToken,
+                    refresh_token = refreshToken,
+                    expires_at_utc = expiresAtUtc.ToString("O")
+                });
+                File.WriteAllText(AuthFilePath, payload);
+            }
+            catch (Exception ex)
+            {
+                _onLog?.Invoke($"[lme_uaflix] Auth: помилка запису {AuthFilePath} - {ex.Message}");
+            }
+            finally
+            {
+                AuthFileLock.Release();
+            }
+        }
+
+        private void DeleteTokensFromDisk()
+        {
+            try
+            {
+                if (File.Exists(AuthFilePath))
+                    File.Delete(AuthFilePath);
+            }
+            catch
+            {
+            }
+        }
+
+        public void ApplyBearerHeader(List<HeadersModel> headers, string accessToken)
+        {
+            if (headers == null || string.IsNullOrWhiteSpace(accessToken))
+                return;
+
+            headers.RemoveAll(h => h.name.Equals("Authorization", StringComparison.OrdinalIgnoreCase));
+            headers.Add(new HeadersModel("Authorization", $"Bearer {accessToken}"));
+        }
+
+        public async Task<UaflixDeviceStartResponse> StartDeviceAuthAsync(string deviceName = "Lampac TV")
+        {
+            try
+            {
+                string url = $"{ApiBaseUrl}/auth/device/start";
+                var payload = new
+                {
+                    installation_id = GetOrCreateInstallationId(),
+                    platform = "android_tv",
+                    device_name = deviceName
+                };
+
+                using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                var headers = new List<HeadersModel>
+                {
+                    new HeadersModel("User-Agent", "Mozilla/5.0"),
+                    new HeadersModel("Accept", "application/json"),
+                    new HeadersModel("X-Client-Info", "lampac-lme-uaflix/6.0")
+                };
+
+                var response = await Http.BasePost(url, content,
+                    timeoutSeconds: 20,
+                    headers: headers,
+                    proxy: _proxyManager?.Get(),
+                    statusCodeOK: false);
+
+                if (response.response == null || string.IsNullOrWhiteSpace(response.content))
+                {
+                    _onLog?.Invoke("[lme_uaflix] Auth: /auth/device/start повернув порожню відповідь");
+                    return null;
+                }
+
+                _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/start status={(int)response.response.StatusCode}");
+                return JsonSerializer.Deserialize<UaflixDeviceStartResponse>(response.content);
+            }
+            catch (Exception ex)
+            {
+                _onLog?.Invoke($"[lme_uaflix] Auth: помилка /auth/device/start - {ex.Message}");
+                return null;
+            }
+        }
+
+        public async Task<UaflixDevicePollResponse> PollDeviceAuthAsync(string deviceCode)
+        {
+            if (string.IsNullOrWhiteSpace(deviceCode))
+                return null;
+
+            try
+            {
+                string url = $"{ApiBaseUrl}/auth/device/poll";
+                var payload = new
+                {
+                    device_code = deviceCode,
+                    installation_id = GetOrCreateInstallationId()
+                };
+
+                using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                var headers = new List<HeadersModel>
+                {
+                    new HeadersModel("User-Agent", "Mozilla/5.0"),
+                    new HeadersModel("Accept", "application/json"),
+                    new HeadersModel("X-Client-Info", "lampac-lme-uaflix/6.0")
+                };
+
+                var response = await Http.BasePost(url, content,
+                    timeoutSeconds: 20,
+                    headers: headers,
+                    proxy: _proxyManager?.Get(),
+                    statusCodeOK: false);
+
+                if (response.response == null || string.IsNullOrWhiteSpace(response.content))
+                    return null;
+
+                var poll = JsonSerializer.Deserialize<UaflixDevicePollResponse>(response.content);
+                if (poll != null && !string.IsNullOrWhiteSpace(poll.access_token))
+                    SaveTokens(poll.access_token, poll.refresh_token, poll.expires_in);
+
+                return poll;
+            }
+            catch (Exception ex)
+            {
+                _onLog?.Invoke($"[lme_uaflix] Auth: помилка /auth/device/poll - {ex.Message}");
+                return null;
+            }
+        }
+
+        public async Task<string> RefreshTokenAsync(string refreshToken = null)
+        {
+            string tokenToUse = !string.IsNullOrWhiteSpace(refreshToken) ? refreshToken : _init?.refresh_token;
+            if (string.IsNullOrWhiteSpace(tokenToUse))
+                return null;
+
+            try
+            {
+                string url = $"{ApiBaseUrl}/auth/refresh";
+                var payload = new
+                {
+                    refresh_token = tokenToUse,
+                    installation_id = GetOrCreateInstallationId()
+                };
+
+                using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                var headers = new List<HeadersModel>
+                {
+                    new HeadersModel("User-Agent", "Mozilla/5.0"),
+                    new HeadersModel("Accept", "application/json"),
+                    new HeadersModel("X-Client-Info", "lampac-lme-uaflix/6.0")
+                };
+
+                var response = await Http.BasePost(url, content,
+                    timeoutSeconds: 20,
+                    headers: headers,
+                    proxy: _proxyManager?.Get(),
+                    statusCodeOK: false);
+
+                if (response.response == null || string.IsNullOrWhiteSpace(response.content))
+                    return null;
+
+                var parsed = JsonSerializer.Deserialize<UaflixTokenResponse>(response.content);
+                if (parsed == null)
+                    return null;
+
+                if (string.Equals(parsed.error, "refresh_token_reused", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(parsed.error, "refresh_token_invalid", StringComparison.OrdinalIgnoreCase))
+                {
+                    _onLog?.Invoke($"[lme_uaflix] Auth: refresh недійсний ({parsed.error}), потрібна повторна прив'язка через /bind/uaflix");
+                    TokenStore.TryRemove(TokenKey, out _);
+                    DeleteTokensFromDisk();
+                    return null;
+                }
+
+                if (!string.IsNullOrWhiteSpace(parsed.access_token))
+                {
+                    SaveTokens(parsed.access_token, parsed.refresh_token, parsed.expires_in);
+                    _onLog?.Invoke("[lme_uaflix] Auth: access_token оновлено через /auth/refresh");
+                    return parsed.access_token;
+                }
+
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _onLog?.Invoke($"[lme_uaflix] Auth: помилка /auth/refresh - {ex.Message}");
+                return null;
+            }
+        }
 
         public async ValueTask<string> GetCookieHeaderAsync(bool forceRefresh = false)
         {

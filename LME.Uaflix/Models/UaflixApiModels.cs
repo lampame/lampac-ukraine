@@ -87,4 +87,34 @@ namespace LME.Uaflix.Models
         public string label { get; set; }
         public string format { get; set; }
     }
+
+    public sealed class UaflixDeviceStartResponse
+    {
+        public string device_code { get; set; }
+        public string user_code { get; set; }
+        public string code { get; set; }
+        public string verification_uri { get; set; }
+        public string verification_url { get; set; }
+        public int? expires_in { get; set; }
+        public int? poll_interval_seconds { get; set; }
+        public int? interval { get; set; }
+    }
+
+    public sealed class UaflixDevicePollResponse
+    {
+        public string status { get; set; }
+        public string error { get; set; }
+        public string access_token { get; set; }
+        public string refresh_token { get; set; }
+        public int? expires_in { get; set; }
+        public int? poll_interval_seconds { get; set; }
+    }
+
+    public sealed class UaflixTokenResponse
+    {
+        public string access_token { get; set; }
+        public string refresh_token { get; set; }
+        public int? expires_in { get; set; }
+        public string error { get; set; }
+    }
 }

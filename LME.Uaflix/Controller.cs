@@ -48,7 +48,8 @@ namespace LME.Uaflix.Controllers
                 return badInitMsg;
 
             var init = this.init;
-            var client = new UaflixV1Client(init, hybridCache, OnLog, proxyManager, httpHydra);
+            var auth = new UaflixAuth(init, memoryCache, OnLog, proxyManager);
+            var client = new UaflixV1Client(init, hybridCache, OnLog, proxyManager, httpHydra, auth);
             bool isSeries = serial == 1;
 
             OnLog($"[lme_uaflix] Index: title='{title}' orig='{original_title}' year={year} serial={serial} href='{href}' s={s} e={e} play={play} pb='{Request.Query["playback_id"]}'");
@@ -280,6 +281,73 @@ namespace LME.Uaflix.Controllers
             return Content(
                 rjson ? epTpl.ToJson() : epTpl.ToHtml(),
                 rjson ? "application/json; charset=utf-8" : "text/html; charset=utf-8");
+        }
+
+        [HttpGet]
+        [Route("bind/uaflix")]
+        [Route("lite/lme_uaflix/bind")]
+        public async Task<ActionResult> Bind(string action = null, string device_code = null)
+        {
+            if (requestInfo == null || !requestInfo.IsLocalIp)
+                return StatusCode(403, "is not local ip");
+
+            var init = this.init;
+            var auth = new UaflixAuth(init, memoryCache, OnLog, proxyManager);
+
+            if (string.Equals(action, "poll", StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.IsNullOrWhiteSpace(device_code))
+                    return Json(new { status = "error", error = "missing device_code" });
+
+                var poll = await auth.PollDeviceAuthAsync(device_code);
+                if (poll == null)
+                    return Json(new { status = "pending" });
+
+                if (!string.IsNullOrWhiteSpace(poll.access_token))
+                    return Json(new { status = "ok", expires_in = poll.expires_in });
+
+                return Json(new { status = poll.status ?? "pending", error = poll.error });
+            }
+
+            var start = await auth.StartDeviceAuthAsync("Lampac TV");
+            if (start == null || string.IsNullOrWhiteSpace(start.device_code))
+                return Content("<h3>Не вдалося ініціювати авторизацію UAFlix.</h3>", "text/html; charset=utf-8");
+
+            string userCode = !string.IsNullOrWhiteSpace(start.user_code) ? start.user_code : (start.code ?? start.device_code);
+            int intervalSec = start.poll_interval_seconds ?? start.interval ?? 5;
+            string verifyUrl = !string.IsNullOrWhiteSpace(start.verification_uri)
+                ? start.verification_uri
+                : (!string.IsNullOrWhiteSpace(start.verification_url) ? start.verification_url : init?.host);
+
+            string html = $@"<!doctype html>
+<html lang='uk'>
+<head><meta charset='utf-8'><title>Прив'язка UAFlix</title></head>
+<body style='font-family:sans-serif;max-width:520px;margin:40px auto;padding:20px;'>
+  <h2>Прив'язка акаунта UAFlix</h2>
+  <p>Відкрийте додаток UAFlix на телефоні або перейдіть за посиланням: <a href='{verifyUrl}' target='_blank'>{verifyUrl}</a></p>
+  <p>Код пристрою: <strong style='font-size:28px;letter-spacing:2px;'>{userCode}</strong></p>
+  <p id='status'>Очікування підтвердження...</p>
+  <script>
+    const code = {System.Text.Json.JsonSerializer.Serialize(start.device_code)};
+    const intervalMs = {Math.Max(3, intervalSec) * 1000};
+    const statusEl = document.getElementById('status');
+    const timer = setInterval(async () => {{
+      try {{
+        const r = await fetch('/bind/uaflix?action=poll&device_code=' + encodeURIComponent(code));
+        const d = await r.json();
+        if (d.status === 'ok') {{
+          statusEl.textContent = 'Акаунт успішно прив\'язано! Токен збережено в пам\'яті сервера.';
+          clearInterval(timer);
+        }} else if (d.error) {{
+          statusEl.textContent = 'Помилка: ' + d.error;
+        }}
+      }} catch (e) {{}}
+    }}, intervalMs);
+  </script>
+</body>
+</html>";
+
+            return Content(html, "text/html; charset=utf-8");
         }
 
         private string BuildStreamUrl(OnlinesSettings init, string streamLink)

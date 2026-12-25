@@ -23,14 +23,16 @@ namespace LME.Uaflix
         private readonly Action<string> _onLog;
         private readonly ProxyManager _proxyManager;
         private readonly HttpHydra _httpHydra;
+        private readonly UaflixAuth _auth;
 
-        public UaflixV1Client(UaflixSettings init, IHybridCache hybridCache, Action<string> onLog, ProxyManager proxyManager, HttpHydra httpHydra = null)
+        public UaflixV1Client(UaflixSettings init, IHybridCache hybridCache, Action<string> onLog, ProxyManager proxyManager, HttpHydra httpHydra = null, UaflixAuth auth = null)
         {
             _init = init;
             _hybridCache = hybridCache;
             _onLog = onLog;
             _proxyManager = proxyManager;
             _httpHydra = httpHydra;
+            _auth = auth;
         }
 
         private string BaseUrl => string.IsNullOrWhiteSpace(_init?.apihost)
@@ -240,6 +242,13 @@ namespace LME.Uaflix
                 new HeadersModel("Accept", "application/json")
             };
 
+            if (_auth != null)
+            {
+                string accessToken = await _auth.GetAccessTokenAsync();
+                if (!string.IsNullOrWhiteSpace(accessToken))
+                    _auth.ApplyBearerHeader(headers, accessToken);
+            }
+
             string content = null;
             if (_httpHydra != null)
             {
@@ -255,6 +264,21 @@ namespace LME.Uaflix
                     timeoutSeconds: 15,
                     proxy: _proxyManager?.Get(),
                     statusCodeOK: false);
+
+                if (resp.response?.StatusCode == HttpStatusCode.Unauthorized && _auth != null)
+                {
+                    _onLog?.Invoke($"[lme_uaflix] HTTP 401 for {url}, trying token refresh");
+                    string refreshedToken = await _auth.RefreshTokenAsync();
+                    if (!string.IsNullOrWhiteSpace(refreshedToken))
+                    {
+                        _auth.ApplyBearerHeader(headers, refreshedToken);
+                        resp = await Http.BaseGet(_init.cors(url),
+                            headers: headers,
+                            timeoutSeconds: 15,
+                            proxy: _proxyManager?.Get(),
+                            statusCodeOK: false);
+                    }
+                }
 
                 if (resp.response?.StatusCode == HttpStatusCode.OK)
                     content = resp.content;

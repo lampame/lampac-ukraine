@@ -14,6 +14,12 @@ namespace LME.Uaflix.Models
 
         public string passwd { get; set; }
 
+        public string access_token { get; set; }
+
+        public string refresh_token { get; set; }
+
+        public string installation_id { get; set; }
+
         public new UaflixSettings Clone()
         {
             return (UaflixSettings)MemberwiseClone();
