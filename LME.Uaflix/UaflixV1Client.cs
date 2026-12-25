@@ -137,17 +137,23 @@ namespace LME.Uaflix
             if (subtitles == null || subtitles.Count == 0)
                 return null;
 
-            var first = subtitles.FirstOrDefault(s => s != null && !string.IsNullOrWhiteSpace(s.url));
-            if (first == null)
-                return null;
+            var tpl = new SubtitleTpl();
+            bool added = false;
 
-            return new SubtitleTpl
+            foreach (var sub in subtitles)
             {
-                append = new List<(string label, string url)>
-                {
-                    (!string.IsNullOrWhiteSpace(first.label) ? first.label : (first.lang ?? "Subtitles"), first.url)
-                }
-            };
+                if (sub == null || string.IsNullOrWhiteSpace(sub.url))
+                    continue;
+
+                string label = !string.IsNullOrWhiteSpace(sub.label)
+                    ? sub.label
+                    : (!string.IsNullOrWhiteSpace(sub.lang) ? sub.lang : "Subtitles");
+
+                tpl.Append(label, sub.url);
+                added = true;
+            }
+
+            return added ? tpl : null;
         }
 
         private static readonly ConcurrentDictionary<string, Task<string>> InFlightRequests = new();
