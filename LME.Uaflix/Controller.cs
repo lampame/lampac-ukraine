@@ -103,7 +103,6 @@ namespace LME.Uaflix.Controllers
             }
 
             // Пошук за назвою + роком + типом (без TMDB/IMDb ID)
-            List<UaflixApiSearchItem> candidates = null;
             long selectedId = 0;
 
             if (!string.IsNullOrWhiteSpace(href) && long.TryParse(href, out long parsedHrefId))
@@ -112,17 +111,21 @@ namespace LME.Uaflix.Controllers
             }
             else
             {
-                var found = new List<UaflixApiSearchItem>();
-                if (!string.IsNullOrWhiteSpace(title))
-                    found.AddRange(await client.SearchAsync(title, year, isSeries));
+                var candidates = new List<UaflixApiSearchItem>();
 
-                if (!string.IsNullOrWhiteSpace(original_title)
-                    && !string.Equals(original_title, title, StringComparison.OrdinalIgnoreCase))
-                {
-                    found.AddRange(await client.SearchAsync(original_title, year, isSeries));
-                }
+                // 1. Пошук по оригіналу + рік
+                if (!string.IsNullOrWhiteSpace(original_title))
+                    candidates = await client.SearchAsync(original_title, year, isSeries);
 
-                candidates = found
+                // 2. Фолбек: українська версія + рік
+                if (candidates.Count == 0 && !string.IsNullOrWhiteSpace(title))
+                    candidates = await client.SearchAsync(title, year, isSeries);
+
+                // 3. Фолбек: українська версія без року (повертаємо все, що є)
+                if (candidates.Count == 0 && !string.IsNullOrWhiteSpace(title))
+                    candidates = await client.SearchAsync(title, 0, isSeries);
+
+                candidates = candidates
                     .GroupBy(i => i.id)
                     .Select(g => g.First())
                     .ToList();
