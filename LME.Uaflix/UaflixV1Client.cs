@@ -1,0 +1,192 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Text.Json;
+using System.Threading.Tasks;
+using System.Web;
+using LME.Uaflix.Models;
+using Shared;
+using Shared.Engine;
+using Shared.Models;
+using Shared.Models.Templates;
+
+namespace LME.Uaflix
+{
+    public sealed class UaflixV1Client
+    {
+        public const string DefaultBaseUrl = "https://app.uafix.net" + "/v1";
+
+        private readonly UaflixSettings _init;
+        private readonly IHybridCache _hybridCache;
+        private readonly Action<string> _onLog;
+        private readonly ProxyManager _proxyManager;
+        private readonly HttpHydra _httpHydra;
+
+        public UaflixV1Client(UaflixSettings init, IHybridCache hybridCache, Action<string> onLog, ProxyManager proxyManager, HttpHydra httpHydra = null)
+        {
+            _init = init;
+            _hybridCache = hybridCache;
+            _onLog = onLog;
+            _proxyManager = proxyManager;
+            _httpHydra = httpHydra;
+        }
+
+        private string BaseUrl => string.IsNullOrWhiteSpace(_init?.apihost)
+            ? DefaultBaseUrl
+            : _init.apihost.TrimEnd('/');
+
+        public async Task<List<UaflixApiSearchItem>> SearchAsync(string query, int year, bool isSeries, int limit = 20)
+        {
+            if (string.IsNullOrWhiteSpace(query))
+                return new List<UaflixApiSearchItem>();
+
+            string kind = isSeries ? "series" : "film";
+            var results = new List<UaflixApiSearchItem>();
+            string cursor = null;
+            int pages = 0;
+
+            while (pages < 3)
+            {
+                pages++;
+                var qs = new List<string>
+                {
+                    $"q={HttpUtility.UrlEncode(query.Trim())}",
+                    $"limit={limit}",
+                    "include_total=true",
+                    $"kind={kind}"
+                };
+
+                if (year > 0)
+                    qs.Add($"year={year}");
+
+                if (!string.IsNullOrWhiteSpace(cursor))
+                    qs.Add($"cursor={HttpUtility.UrlEncode(cursor)}");
+
+                string url = $"{BaseUrl}/search?{string.Join("&", qs)}";
+                string json = await GetJsonAsync(url, $"search:{kind}:{query}:{year}:{cursor ?? "0"}", 10);
+                if (string.IsNullOrWhiteSpace(json))
+                    break;
+
+                var page = JsonSerializer.Deserialize<UaflixApiSearchResponse>(json);
+                if (page?.items == null || page.items.Count == 0)
+                    break;
+
+                results.AddRange(page.items.Where(i => i != null && !i.is_announcement && i.has_playback));
+
+                if (string.IsNullOrWhiteSpace(page.next_cursor))
+                    break;
+
+                cursor = page.next_cursor;
+            }
+
+            return results;
+        }
+
+        public async Task<List<UaflixApiEpisodeItem>> GetEpisodesAsync(long seriesId)
+        {
+            string url = $"{BaseUrl}/titles/{seriesId}/episodes";
+            string json = await GetJsonAsync(url, $"episodes:{seriesId}", 15);
+            if (string.IsNullOrWhiteSpace(json))
+                return new List<UaflixApiEpisodeItem>();
+
+            try
+            {
+                var items = JsonSerializer.Deserialize<List<UaflixApiEpisodeItem>>(json);
+                return items ?? new List<UaflixApiEpisodeItem>();
+            }
+            catch
+            {
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("items", out var itemsEl))
+                {
+                    return JsonSerializer.Deserialize<List<UaflixApiEpisodeItem>>(itemsEl.GetRawText())
+                        ?? new List<UaflixApiEpisodeItem>();
+                }
+                return new List<UaflixApiEpisodeItem>();
+            }
+        }
+
+        public async Task<UaflixApiPlaybackResponse> GetPlaybackAsync(long id, int? season = null, int? episode = null)
+        {
+            var qs = new List<string>
+            {
+                "platform=web",
+                "ads=ima",
+                "edition=standard"
+            };
+
+            if (season.HasValue && season.Value > 0)
+                qs.Add($"season={season.Value}");
+
+            if (episode.HasValue && episode.Value > 0)
+                qs.Add($"episode={episode.Value}");
+
+            string url = $"{BaseUrl}/playback/{id}?{string.Join("&", qs)}";
+            string cacheKey = $"playback:{id}:{season ?? 0}:{episode ?? 0}";
+            string json = await GetJsonAsync(url, cacheKey, 5);
+            if (string.IsNullOrWhiteSpace(json))
+                return null;
+
+            return JsonSerializer.Deserialize<UaflixApiPlaybackResponse>(json);
+        }
+
+        public static List<SubtitleTpl> MapSubtitles(List<UaflixApiSubtitle> subtitles)
+        {
+            if (subtitles == null || subtitles.Count == 0)
+                return null;
+
+            return subtitles
+                .Where(s => s != null && !string.IsNullOrWhiteSpace(s.url))
+                .Select(s => new SubtitleTpl
+                {
+                    url = s.url,
+                    label = !string.IsNullOrWhiteSpace(s.label) ? s.label : (s.lang ?? "Subtitles")
+                })
+                .ToList();
+        }
+
+        private async Task<string> GetJsonAsync(string url, string keySuffix, int ttlMinutes)
+        {
+            string memKey = $"lme_uaflix:v1:{keySuffix}";
+            if (_hybridCache != null && _hybridCache.TryGetValue(memKey, out string cached) && !string.IsNullOrWhiteSpace(cached))
+                return cached;
+
+            return await SingleFlightCache.GetOrCreateAsync<string>(memKey, _hybridCache, async _ =>
+            {
+                if (_hybridCache != null && _hybridCache.TryGetValue(memKey, out string hit) && !string.IsNullOrWhiteSpace(hit))
+                    return hit;
+
+                var headers = new List<HeadersModel>
+                {
+                    new HeadersModel("User-Agent", "Mozilla/5.0"),
+                    new HeadersModel("Accept", "application/json")
+                };
+
+                string content = null;
+                if (_httpHydra != null)
+                {
+                    content = await _httpHydra.Get(url, newheaders: headers, statusCodeOK: false);
+                }
+                else
+                {
+                    var resp = await Http.BaseGet(_init.cors(url),
+                        headers: headers,
+                        timeoutSeconds: 15,
+                        proxy: _proxyManager?.Get(),
+                        statusCodeOK: false);
+
+                    if (resp.response?.StatusCode == HttpStatusCode.OK)
+                        content = resp.content;
+                    else if (resp.response != null)
+                        _onLog?.Invoke($"lme_uaflix v1: HTTP {(int)resp.response.StatusCode} for {url}");
+                }
+
+                if (!string.IsNullOrWhiteSpace(content) && _hybridCache != null)
+                    _hybridCache.Set(memKey, content, CacheHelper.CacheTime(ttlMinutes));
+
+                return content;
+            });
+        }
+    }
+}
