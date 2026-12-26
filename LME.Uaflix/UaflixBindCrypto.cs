@@ -129,6 +129,23 @@ namespace LME.Uaflix
             }
         }
 
+        public static void DeleteRecord(string aesGcmKey)
+        {
+            string normalizedKey = NormalizeKey(aesGcmKey);
+            if (normalizedKey == null)
+                return;
+
+            try
+            {
+                string path = GetBindFilePath(normalizedKey);
+                if (File.Exists(path))
+                    File.Delete(path);
+            }
+            catch
+            {
+            }
+        }
+
         private static byte[] DeriveAes256Key(string normalizedKey)
         {
             return SHA256.HashData(Encoding.UTF8.GetBytes(normalizedKey));

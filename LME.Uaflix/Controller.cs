@@ -289,8 +289,17 @@ namespace LME.Uaflix.Controllers
         [Microsoft.AspNetCore.Authorization.AllowAnonymous]
         [Route("/bind/uaflix")]
         [Route("lite/lme_uaflix/bind")]
-        public async Task<ActionResult> Bind(string action = null, string device_code = null, string aesGcmKey = null, string account_email = null)
+        public async Task<ActionResult> Bind(
+            [FromQuery(Name = "action")] string action = null,
+            [FromQuery(Name = "device_code")] string device_code = null,
+            [FromQuery(Name = "aesGcmKey")] string aesGcmKey = null,
+            [FromQuery(Name = "account_email")] string account_email = null,
+            [FromHeader(Name = "X-Device-Secret")] string device_secret = null)
         {
+            // УВАГА: параметр не можна лишати без [FromQuery]. MVC кладе в RouteData
+            // значення "action" = "Bind" (ім'я методу), а Route має вищий приоритет
+            // за Query у model binding. Через це ?action=poll ніколи не доходив до
+            // гілки poll, і кожен полінг стартував новий device-code.
             string resolvedAccount = ResolveAccountIdentity(account_email);
 
             string resolvedKey = ResolveAesGcmKey(aesGcmKey, resolvedAccount);
@@ -321,66 +330,79 @@ namespace LME.Uaflix.Controllers
             if (string.Equals(action, "poll", StringComparison.OrdinalIgnoreCase))
             {
                 if (string.IsNullOrWhiteSpace(device_code))
-                    return Json(new { status = "error", error = "missing device_code" });
+                    return Json(new { status = "error", error = "missing_device_code" });
 
-                var poll = await auth.PollDeviceAuthAsync(device_code);
+                var poll = await auth.PollDeviceAuthAsync(device_code, device_secret);
                 if (poll == null)
-                    return Json(new { status = "pending" });
+                    return Json(new { status = "pending", poll_interval_seconds = 5 });
 
                 if (!string.IsNullOrWhiteSpace(poll.access_token))
-                    return Json(new { status = "ok", expires_in = poll.expires_in });
+                    return Json(new { status = "ok", poll_interval_seconds = poll.poll_interval_seconds });
 
-                return Json(new { status = poll.status ?? "pending", error = poll.error });
+                string pollStatus = string.IsNullOrWhiteSpace(poll.status) ? "pending" : poll.status.Trim().ToLowerInvariant();
+                if (pollStatus == "pending")
+                    return Json(new { status = "pending", poll_interval_seconds = poll.poll_interval_seconds ?? 5 });
+
+                return Json(new { status = pollStatus, error = poll.error });
             }
 
             var start = await auth.StartDeviceAuthAsync("Lampac TV");
-            string authCode = !string.IsNullOrWhiteSpace(start?.code)
-                ? start.code
-                : (!string.IsNullOrWhiteSpace(start?.device_code) ? start.device_code : start?.user_code);
+            string authCode = start?.code;
             if (start == null || string.IsNullOrWhiteSpace(authCode))
                 return Content("<h3>Не вдалося ініціювати авторизацію UAFlix.</h3>", "text/html; charset=utf-8");
 
-            string userCode = !string.IsNullOrWhiteSpace(start.user_code) ? start.user_code : authCode;
-            int intervalSec = start.poll_interval_seconds ?? start.interval ?? 5;
-            string verifyUrl = !string.IsNullOrWhiteSpace(start.verification_uri)
-                ? start.verification_uri
-                : (!string.IsNullOrWhiteSpace(start.verification_url)
-                    ? start.verification_url
-                    : (!string.IsNullOrWhiteSpace(start.verification_uri_complete)
-                        ? start.verification_uri_complete
-                        : (!string.IsNullOrWhiteSpace(start.verification_url_complete)
-                            ? start.verification_url_complete
-                            : init?.host)));
+            int intervalSec = Math.Max(3, start.poll_interval_seconds ?? 5);
+            string verifyBlock = !string.IsNullOrWhiteSpace(start.verification_url)
+                ? $"<p>Відкрийте посилання для входу: <a href='{start.verification_url}' target='_blank'>{start.verification_url}</a></p>"
+                : "<p>Відкрийте застосунок UAFlix на телефоні, зайдіть у розділ пристроїв і введіть код:</p>";
 
             string html = $@"<!doctype html>
 <html lang='uk'>
 <head><meta charset='utf-8'><title>Прив'язка UAFlix</title></head>
 <body style='font-family:sans-serif;max-width:520px;margin:40px auto;padding:20px;'>
   <h2>Прив'язка акаунта UAFlix</h2>
-  <p>Відкрийте додаток UAFlix на телефоні або перейдіть за посиланням: <a href='{verifyUrl}' target='_blank'>{verifyUrl}</a></p>
-  <p>Код пристрою: <strong style='font-size:28px;letter-spacing:2px;'>{userCode}</strong></p>
+  {verifyBlock}
+  <p>Код пристрою: <strong style='font-size:28px;letter-spacing:2px;'>{authCode}</strong></p>
   <p id='status'>Очікування підтвердження...</p>
   <script>
     const code = {System.Text.Json.JsonSerializer.Serialize(authCode)};
-    const aesKey = {System.Text.Json.JsonSerializer.Serialize(aesGcmKey ?? string.Empty)};
+    const deviceSecret = {System.Text.Json.JsonSerializer.Serialize(start.device_secret)};
+    const aesKey = {System.Text.Json.JsonSerializer.Serialize(resolvedKey)};
     const accountEmail = {System.Text.Json.JsonSerializer.Serialize(resolvedAccount ?? string.Empty)};
-    const intervalMs = {Math.Max(3, intervalSec) * 1000};
+
     const statusEl = document.getElementById('status');
-    const timer = setInterval(async () => {{
+    let intervalMs = {intervalSec * 1000};
+    let stopped = false;
+
+    async function poll() {{
+      if (stopped) return;
       try {{
         let url = '/bind/uaflix?action=poll&device_code=' + encodeURIComponent(code);
         if (aesKey) url += '&aesGcmKey=' + encodeURIComponent(aesKey);
         if (accountEmail) url += '&account_email=' + encodeURIComponent(accountEmail);
-        const r = await fetch(url);
+        const headers = {{ 'Accept': 'application/json' }};
+        if (deviceSecret) headers['X-Device-Secret'] = deviceSecret;
+        const r = await fetch(url, {{ headers: headers }});
         const d = await r.json();
+        if (d.poll_interval_seconds) intervalMs = Math.max(3, d.poll_interval_seconds) * 1000;
         if (d.status === 'ok') {{
-          statusEl.textContent = 'Акаунт успішно прив\'язано! Токен зашифровано та збережено.';
-          clearInterval(timer);
-        }} else if (d.error) {{
-          statusEl.textContent = 'Помилка: ' + d.error;
+          stopped = true;
+          statusEl.textContent = 'Акаунт успішно прив\'язано! Токен збережено.';
+          return;
+        }}
+        if (d.status === 'expired') {{
+          stopped = true;
+          statusEl.textContent = 'Код прострочено. Оновіть сторінку, щоб отримати новий.';
+          return;
+        }}
+        if (d.status === 'error') {{
+          statusEl.textContent = 'Помилка: ' + (d.error || 'невідома');
         }}
       }} catch (e) {{}}
-    }}, intervalMs);
+      if (!stopped) setTimeout(poll, intervalMs);
+    }}
+
+    setTimeout(poll, intervalMs);
   </script>
 </body>
 </html>";

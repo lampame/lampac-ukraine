@@ -90,33 +90,46 @@ namespace LME.Uaflix.Models
 
     public sealed class UaflixDeviceStartResponse
     {
-        public string device_code { get; set; }
-        public string user_code { get; set; }
         public string code { get; set; }
-        public string verification_uri { get; set; }
+        public string device_secret { get; set; }
         public string verification_url { get; set; }
-        public string verification_uri_complete { get; set; }
-        public string verification_url_complete { get; set; }
         public int? expires_in { get; set; }
         public int? poll_interval_seconds { get; set; }
-        public int? interval { get; set; }
+    }
+
+    public sealed class UaflixTokenPair
+    {
+        public string access_token { get; set; }
+        public string refresh_token { get; set; }
+        public string access_expires_at { get; set; }
+        public string refresh_expires_at { get; set; }
     }
 
     public sealed class UaflixDevicePollResponse
     {
         public string status { get; set; }
-        public string error { get; set; }
-        public string access_token { get; set; }
-        public string refresh_token { get; set; }
-        public int? expires_in { get; set; }
+        public UaflixTokenPair tokens { get; set; }
         public int? poll_interval_seconds { get; set; }
+        public string error { get; set; }
+
+        public string access_token => tokens?.access_token;
+        public string refresh_token => tokens?.refresh_token;
     }
 
-    public sealed class UaflixTokenResponse
+    public sealed class UaflixTokenResponse : UaflixTokenPair
     {
-        public string access_token { get; set; }
-        public string refresh_token { get; set; }
         public int? expires_in { get; set; }
         public string error { get; set; }
+    }
+
+    public sealed class UaflixErrorBody
+    {
+        public string code { get; set; }
+        public string message { get; set; }
+    }
+
+    public sealed class UaflixErrorResponse
+    {
+        public UaflixErrorBody error { get; set; }
     }
 }

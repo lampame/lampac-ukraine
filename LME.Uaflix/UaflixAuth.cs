@@ -5,6 +5,7 @@ using Microsoft.Extensions.Caching.Memory;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -176,17 +177,16 @@ namespace LME.Uaflix
             return null;
         }
 
-        public void SaveTokens(string accessToken, string refreshToken, int? expiresInSeconds = null)
+        public void SaveTokens(string accessToken, string refreshToken, int? expiresInSeconds = null, DateTime? expiresAtUtc = null)
         {
             if (string.IsNullOrWhiteSpace(accessToken))
                 return;
 
-            int ttl = expiresInSeconds.HasValue && expiresInSeconds.Value > 60
-                ? expiresInSeconds.Value
-                : 3600;
+            DateTime expires = expiresAtUtc.HasValue && expiresAtUtc.Value > DateTime.UtcNow
+                ? expiresAtUtc.Value
+                : DateTime.UtcNow.AddSeconds(expiresInSeconds.HasValue && expiresInSeconds.Value > 60 ? expiresInSeconds.Value : 3600);
 
-            DateTime expiresAtUtc = DateTime.UtcNow.AddSeconds(ttl);
-            TokenStore[TokenKey] = (accessToken, refreshToken, expiresAtUtc);
+            TokenStore[TokenKey] = (accessToken, refreshToken, expires);
 
             if (_init != null)
             {
@@ -195,7 +195,7 @@ namespace LME.Uaflix
                     _init.refresh_token = refreshToken;
             }
 
-            SaveTokensToDisk(accessToken, refreshToken, expiresAtUtc);
+            SaveTokensToDisk(accessToken, refreshToken, expires);
 
             if (_aesGcmKey != null)
             {
@@ -207,7 +207,7 @@ namespace LME.Uaflix
                         access_token = accessToken,
                         refresh_token = refreshToken,
                         installation_id = _init?.installation_id,
-                        expires_at_utc = expiresAtUtc
+                        expires_at_utc = expires
                     });
                 }
                 catch (Exception ex)
@@ -304,16 +304,59 @@ namespace LME.Uaflix
             PropertyNameCaseInsensitive = true
         };
 
+        private static string SessionKey(string code)
+            => string.IsNullOrWhiteSpace(code) ? string.Empty : code.Trim().ToUpperInvariant();
+
+        private static void PruneDeviceAuthSessions()
+        {
+            DateTime now = DateTime.UtcNow;
+            foreach (var pair in DeviceAuthSessions)
+            {
+                if (pair.Value == null || pair.Value.expiresAtUtc <= now)
+                    DeviceAuthSessions.TryRemove(pair.Key, out _);
+            }
+        }
+
+        private static DateTime? ParseUtc(string iso)
+        {
+            if (string.IsNullOrWhiteSpace(iso))
+                return null;
+
+            return DateTimeOffset.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed)
+                ? parsed.UtcDateTime
+                : null;
+        }
+
+        private static UaflixErrorBody TryReadError(string content)
+        {
+            if (string.IsNullOrWhiteSpace(content))
+                return null;
+
+            try
+            {
+                return JsonSerializer.Deserialize<UaflixErrorResponse>(content, JsonOptions)?.error;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         public async Task<UaflixDeviceStartResponse> StartDeviceAuthAsync(string deviceName = "Lampac TV")
         {
             try
             {
+                PruneDeviceAuthSessions();
+
                 string url = $"{ApiBaseUrl}/auth/device/start";
                 var payload = new
                 {
-                    installation_id = GetOrCreateInstallationId(),
-                    platform = "android_tv",
-                    device_name = deviceName
+                    device = new
+                    {
+                        installation_id = GetOrCreateInstallationId(),
+                        name = string.IsNullOrWhiteSpace(deviceName) ? "Lampac TV" : deviceName,
+                        kind = "tv"
+                    }
                 };
 
                 using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
@@ -321,7 +364,7 @@ namespace LME.Uaflix
                 {
                     new HeadersModel("User-Agent", "Mozilla/5.0"),
                     new HeadersModel("Accept", "application/json"),
-                    new HeadersModel("X-Client-Info", "lampac-lme-uaflix/6.0")
+                    new HeadersModel("X-Client-Info", "lampac-lme-uaflix/6.2")
                 };
 
                 var response = await Http.BasePost(url, content,
@@ -336,8 +379,31 @@ namespace LME.Uaflix
                     return null;
                 }
 
-                _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/start status={(int)response.response.StatusCode}, body={response.content}");
-                return JsonSerializer.Deserialize<UaflixDeviceStartResponse>(response.content, JsonOptions);
+                int statusCode = (int)response.response.StatusCode;
+                if (!response.response.IsSuccessStatusCode)
+                {
+                    var err = TryReadError(response.content);
+                    _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/start status={statusCode}, error={err?.code}, message={err?.message}");
+                    return null;
+                }
+
+                var start = JsonSerializer.Deserialize<UaflixDeviceStartResponse>(response.content, JsonOptions);
+                if (start == null || string.IsNullOrWhiteSpace(start.code) || string.IsNullOrWhiteSpace(start.device_secret))
+                {
+                    _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/start status={statusCode}, некоректна відповідь");
+                    return null;
+                }
+
+                int ttl = start.expires_in.HasValue && start.expires_in.Value > 0 ? start.expires_in.Value : 600;
+                DeviceAuthSessions[SessionKey(start.code)] = new DeviceAuthSession
+                {
+                    code = start.code,
+                    deviceSecret = start.device_secret,
+                    expiresAtUtc = DateTime.UtcNow.AddSeconds(ttl)
+                };
+
+                _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/start status={statusCode}, code={start.code}, expires_in={ttl}, poll_interval={start.poll_interval_seconds}");
+                return start;
             }
             catch (Exception ex)
             {
@@ -346,41 +412,92 @@ namespace LME.Uaflix
             }
         }
 
-        public async Task<UaflixDevicePollResponse> PollDeviceAuthAsync(string deviceCode)
+        public async Task<UaflixDevicePollResponse> PollDeviceAuthAsync(string deviceCode, string fallbackDeviceSecret = null)
         {
             if (string.IsNullOrWhiteSpace(deviceCode))
                 return null;
 
+            string key = SessionKey(deviceCode);
+            DeviceAuthSessions.TryGetValue(key, out var session);
+
+            string secret = session?.deviceSecret;
+            if (string.IsNullOrWhiteSpace(secret))
+                secret = fallbackDeviceSecret;
+
+            if (string.IsNullOrWhiteSpace(secret))
+            {
+                _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/poll - невідомий код {deviceCode}");
+                return new UaflixDevicePollResponse { status = "expired", error = "device_code_unknown" };
+            }
+
+            if (session != null && session.expiresAtUtc <= DateTime.UtcNow)
+            {
+                DeviceAuthSessions.TryRemove(key, out _);
+                _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/poll - код {deviceCode} прострочено");
+                return new UaflixDevicePollResponse { status = "expired", error = "device_code_expired" };
+            }
+
             try
             {
                 string url = $"{ApiBaseUrl}/auth/device/poll";
-                var payload = new
-                {
-                    device_code = deviceCode,
-                    installation_id = GetOrCreateInstallationId()
-                };
-
-                using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
                 var headers = new List<HeadersModel>
                 {
                     new HeadersModel("User-Agent", "Mozilla/5.0"),
                     new HeadersModel("Accept", "application/json"),
-                    new HeadersModel("X-Client-Info", "lampac-lme-uaflix/6.0")
+                    new HeadersModel("X-Device-Secret", secret),
+                    new HeadersModel("X-Client-Info", "lampac-lme-uaflix/6.2")
                 };
 
-                var response = await Http.BasePost(url, content,
-                    timeoutSeconds: 20,
+                var response = await Http.BaseGet(url,
                     headers: headers,
+                    timeoutSeconds: 20,
                     proxy: _proxyManager?.Get(),
                     statusCodeOK: false);
 
                 if (response.response == null || string.IsNullOrWhiteSpace(response.content))
                     return null;
 
-                _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/poll status={(int)response.response.StatusCode}");
+                int statusCode = (int)response.response.StatusCode;
+                if (!response.response.IsSuccessStatusCode)
+                {
+                    var err = TryReadError(response.content);
+                    _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/poll status={statusCode}, error={err?.code}, message={err?.message}");
+                    if (statusCode == 400 || statusCode == 404 || statusCode == 410 || statusCode == 422)
+                    {
+                        DeviceAuthSessions.TryRemove(key, out _);
+                        return new UaflixDevicePollResponse { status = "expired", error = err?.code ?? "device_poll_rejected" };
+                    }
+
+                    return null;
+                }
+
                 var poll = JsonSerializer.Deserialize<UaflixDevicePollResponse>(response.content, JsonOptions);
-                if (poll != null && !string.IsNullOrWhiteSpace(poll.access_token))
-                    SaveTokens(poll.access_token, poll.refresh_token, poll.expires_in);
+                if (poll == null)
+                    return null;
+
+                string pollStatus = poll.status ?? "pending";
+                if (string.Equals(pollStatus, "approved", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(poll.access_token))
+                    {
+                        DateTime? accessExpiresAt = ParseUtc(poll.tokens?.access_expires_at);
+                        SaveTokens(poll.access_token, poll.refresh_token, expiresAtUtc: accessExpiresAt);
+                        DeviceAuthSessions.TryRemove(key, out _);
+                        _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/poll approved, токен збережено, access_expires_at={accessExpiresAt:O}");
+                    }
+                    else
+                    {
+                        DeviceAuthSessions.TryRemove(key, out _);
+                        poll.status = "expired";
+                        poll.error = "approved_without_tokens";
+                        _onLog?.Invoke("[lme_uaflix] Auth: /auth/device/poll approved без tokens");
+                    }
+                }
+                else if (string.Equals(pollStatus, "expired", StringComparison.OrdinalIgnoreCase))
+                {
+                    DeviceAuthSessions.TryRemove(key, out _);
+                    _onLog?.Invoke("[lme_uaflix] Auth: /auth/device/poll expired");
+                }
 
                 return poll;
             }
@@ -388,6 +505,19 @@ namespace LME.Uaflix
             {
                 _onLog?.Invoke($"[lme_uaflix] Auth: помилка /auth/device/poll - {ex.Message}");
                 return null;
+            }
+        }
+
+        private void ClearLocalAuth()
+        {
+            TokenStore.TryRemove(TokenKey, out _);
+            DeleteTokensFromDisk();
+            if (_aesGcmKey != null)
+                UaflixBindCrypto.DeleteRecord(_aesGcmKey);
+            if (_init != null)
+            {
+                _init.access_token = null;
+                _init.refresh_token = null;
             }
         }
 
@@ -402,8 +532,7 @@ namespace LME.Uaflix
                 string url = $"{ApiBaseUrl}/auth/refresh";
                 var payload = new
                 {
-                    refresh_token = tokenToUse,
-                    installation_id = GetOrCreateInstallationId()
+                    refresh_token = tokenToUse
                 };
 
                 using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
@@ -411,7 +540,7 @@ namespace LME.Uaflix
                 {
                     new HeadersModel("User-Agent", "Mozilla/5.0"),
                     new HeadersModel("Accept", "application/json"),
-                    new HeadersModel("X-Client-Info", "lampac-lme-uaflix/6.0")
+                    new HeadersModel("X-Client-Info", "lampac-lme-uaflix/6.2")
                 };
 
                 var response = await Http.BasePost(url, content,
@@ -423,27 +552,31 @@ namespace LME.Uaflix
                 if (response.response == null || string.IsNullOrWhiteSpace(response.content))
                     return null;
 
-                var parsed = JsonSerializer.Deserialize<UaflixTokenResponse>(response.content);
-                if (parsed == null)
-                    return null;
-
-                if (string.Equals(parsed.error, "refresh_token_reused", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(parsed.error, "refresh_token_invalid", StringComparison.OrdinalIgnoreCase))
+                if (!response.response.IsSuccessStatusCode)
                 {
-                    _onLog?.Invoke($"[lme_uaflix] Auth: refresh недійсний ({parsed.error}), потрібна повторна прив'язка через /bind/uaflix");
-                    TokenStore.TryRemove(TokenKey, out _);
-                    DeleteTokensFromDisk();
+                    int statusCode = (int)response.response.StatusCode;
+                    var err = TryReadError(response.content);
+                    _onLog?.Invoke($"[lme_uaflix] Auth: /auth/refresh status={statusCode}, error={err?.code}, message={err?.message}");
+
+                    if (statusCode == 400 || statusCode == 401 || statusCode == 403
+                        || string.Equals(err?.code, "refresh_token_invalid", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(err?.code, "refresh_token_reused", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(err?.code, "refresh_token_expired", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _onLog?.Invoke("[lme_uaflix] Auth: refresh недійсний, потрібна повторна прив'язка через /bind/uaflix");
+                        ClearLocalAuth();
+                    }
+
                     return null;
                 }
 
-                if (!string.IsNullOrWhiteSpace(parsed.access_token))
-                {
-                    SaveTokens(parsed.access_token, parsed.refresh_token, parsed.expires_in);
-                    _onLog?.Invoke("[lme_uaflix] Auth: access_token оновлено через /auth/refresh");
-                    return parsed.access_token;
-                }
+                var parsed = JsonSerializer.Deserialize<UaflixTokenResponse>(response.content, JsonOptions);
+                if (parsed == null || string.IsNullOrWhiteSpace(parsed.access_token))
+                    return null;
 
-                return null;
+                SaveTokens(parsed.access_token, parsed.refresh_token, expiresAtUtc: ParseUtc(parsed.access_expires_at));
+                _onLog?.Invoke("[lme_uaflix] Auth: access_token оновлено через /auth/refresh");
+                return parsed.access_token;
             }
             catch (Exception ex)
             {
