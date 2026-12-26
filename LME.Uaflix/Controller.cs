@@ -290,10 +290,6 @@ namespace LME.Uaflix.Controllers
         public async Task<ActionResult> Bind(string action = null, string device_code = null, string aesGcmKey = null, string account_email = null)
         {
             string resolvedAccount = ResolveAccountIdentity(account_email);
-            bool hasAccountAuth = !string.IsNullOrWhiteSpace(resolvedAccount);
-
-            if (!hasAccountAuth && (requestInfo == null || !requestInfo.IsLocalIp))
-                return StatusCode(403, "is not local ip");
 
             string resolvedKey = ResolveAesGcmKey(aesGcmKey, resolvedAccount);
             if (string.IsNullOrWhiteSpace(resolvedKey))
