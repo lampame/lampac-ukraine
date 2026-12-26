@@ -305,13 +305,8 @@ namespace LME.Uaflix.Controllers
             string resolvedKey = ResolveAesGcmKey(aesGcmKey, resolvedAccount);
             if (string.IsNullOrWhiteSpace(resolvedKey))
             {
-                return StatusCode(400, Content(
-                    "<!doctype html><html lang='uk'><head><meta charset='utf-8'><title>Помилка прив'язки UAFlix</title></head>" +
-                    "<body style='font-family:sans-serif;max-width:520px;margin:40px auto;padding:20px;'>" +
-                    "<h3>Відсутній параметр aesGcmKey</h3>" +
-                    "<p>Відкрийте <code>/kit</code> та увійдіть знову, після чого повторіть прив'язку UAFlix.</p>" +
-                    "</body></html>",
-                    "text/html; charset=utf-8"));
+                return BindError("Відсутній параметр aesGcmKey",
+                    "Відкрийте /kit та увійдіть знову, після чого повторіть прив'язку UAFlix.");
             }
 
             if (string.IsNullOrWhiteSpace(HttpContext.Request.Cookies["aesgcmkey"]))
@@ -336,79 +331,184 @@ namespace LME.Uaflix.Controllers
                 if (poll == null)
                     return Json(new { status = "pending", poll_interval_seconds = 5 });
 
-                if (!string.IsNullOrWhiteSpace(poll.access_token))
-                    return Json(new { status = "ok", poll_interval_seconds = poll.poll_interval_seconds });
+                // approved → ok (сумісність із фронтендом bind-сторінки)
+                string pollStatus = poll.normalizedStatus;
 
-                string pollStatus = string.IsNullOrWhiteSpace(poll.status) ? "pending" : poll.status.Trim().ToLowerInvariant();
+                if (pollStatus == "ok")
+                {
+                    OnLog($"[lme_uaflix] Bind: пристрій підтверджено, limit_reached={poll.devices?.limit_reached}, signed_out={poll.devices?.signed_out}");
+                    return Json(new
+                    {
+                        status = "ok",
+                        poll_interval_seconds = poll.poll_interval_seconds,
+                        limit_reached = poll.devices?.limit_reached == true,
+                        signed_out = poll.devices?.signed_out ?? 0
+                    });
+                }
+
                 if (pollStatus == "pending")
                     return Json(new { status = "pending", poll_interval_seconds = poll.poll_interval_seconds ?? 5 });
 
-                return Json(new { status = pollStatus, error = poll.error });
+                return Json(new { status = pollStatus, error = poll.error, poll_interval_seconds = poll.poll_interval_seconds });
             }
 
-            var start = await auth.StartDeviceAuthAsync("Lampac TV");
+            // /bind/uaflix — тільки device-auth: рівно один device/start на відкриття сторінки
+            var start = await auth.StartDeviceAuthAsync();
             string authCode = start?.code;
             if (start == null || string.IsNullOrWhiteSpace(authCode))
-                return Content("<h3>Не вдалося ініціювати авторизацію UAFlix.</h3>", "text/html; charset=utf-8");
+                return BindError("UAFlix недоступний", "Не вдалося ініціювати авторизацію. Спробуйте ще раз пізніше.");
+
+            var previousRecord = UaflixBindCrypto.TryLoadRecord(resolvedKey);
+            string rebindNote = previousRecord?.needs_rebind == true
+                ? "<p style='color:#b45309;font-weight:600;'>Попередня прив'язка недійсна — виконайте нову.</p>"
+                : string.Empty;
 
             int intervalSec = Math.Max(3, start.poll_interval_seconds ?? 5);
-            string verifyBlock = !string.IsNullOrWhiteSpace(start.verification_url)
-                ? $"<p>Відкрийте посилання для входу: <a href='{start.verification_url}' target='_blank'>{start.verification_url}</a></p>"
+            bool hasVerifyUrl = !string.IsNullOrWhiteSpace(start.verification_url);
+
+            string verifyBlock = hasVerifyUrl
+                ? $"<p>Відкрийте <a href='{HtmlEnc(start.verification_url)}' target='_blank' rel='noopener'>{HtmlEnc(start.verification_url)}</a> або відскануйте QR-код:</p>"
                 : "<p>Відкрийте застосунок UAFlix на телефоні, зайдіть у розділ пристроїв і введіть код:</p>";
 
-            string html = $@"<!doctype html>
+            string qrBlock = hasVerifyUrl ? "<div id='qr' style='margin:16px 0;'></div>" : string.Empty;
+
+            string html = $$"""
+<!doctype html>
 <html lang='uk'>
-<head><meta charset='utf-8'><title>Прив'язка UAFlix</title></head>
-<body style='font-family:sans-serif;max-width:520px;margin:40px auto;padding:20px;'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Прив'язка UAFlix</title>
+<style>
+  body { font-family: -apple-system, Segoe UI, Roboto, sans-serif; max-width: 520px; margin: 40px auto; padding: 0 20px; color: #111; line-height: 1.5; }
+  .code { font-size: 32px; font-weight: 700; letter-spacing: 4px; font-family: ui-monospace, Menlo, monospace; background: #f3f4f6; border-radius: 10px; padding: 12px 16px; display: inline-block; }
+  #status { margin-top: 16px; font-weight: 600; }
+  .hint { color: #555; font-size: 14px; }
+  button { margin-top: 16px; margin-right: 8px; padding: 10px 18px; font-size: 15px; border-radius: 8px; border: 0; background: #2563eb; color: #fff; cursor: pointer; }
+  button[hidden] { display: none; }
+</style>
+</head>
+<body>
   <h2>Прив'язка акаунта UAFlix</h2>
-  {verifyBlock}
-  <p>Код пристрою: <strong style='font-size:28px;letter-spacing:2px;'>{authCode}</strong></p>
+  {{rebindNote}}
+  {{verifyBlock}}
+  {{qrBlock}}
+  <p>Код пристрою:</p>
+  <div class='code' id='device-code'>{{HtmlEnc(authCode)}}</div>
   <p id='status'>Очікування підтвердження...</p>
+  <p class='hint' id='hint'>Не закривайте цю сторінку до завершення прив'язки.</p>
+  <button id='restart' hidden onclick='window.location.reload()'>Новий код</button>
+  <button id='gotokit' hidden onclick='window.location.href="/kit"'>Перейти в /kit</button>
   <script>
-    const code = {System.Text.Json.JsonSerializer.Serialize(authCode)};
-    const deviceSecret = {System.Text.Json.JsonSerializer.Serialize(start.device_secret)};
-    const aesKey = {System.Text.Json.JsonSerializer.Serialize(resolvedKey)};
-    const accountEmail = {System.Text.Json.JsonSerializer.Serialize(resolvedAccount ?? string.Empty)};
+    const code = {{Js(authCode)}};
+    const deviceSecret = {{Js(start.device_secret)}};
+    const aesKey = {{Js(resolvedKey)}};
+    const accountEmail = {{Js(resolvedAccount ?? "")}};
+    const verifyUrl = {{Js(start.verification_url ?? "")}};
+    const initialIntervalMs = {{intervalSec * 1000}};
+
+    (function () {
+      const qrEl = document.getElementById('qr');
+      if (!qrEl || !verifyUrl) return;
+      function draw() {
+        try {
+          const qr = new QRCodeStyling({ width: 220, height: 220, data: verifyUrl, dotsOptions: { color: '#111827' }, backgroundOptions: { color: '#ffffff' } });
+          qrEl.innerHTML = '';
+          qr.append(qrEl);
+        } catch (e) {}
+      }
+      if (window.QRCodeStyling) { draw(); return; }
+      const sc = document.createElement('script');
+      sc.src = 'https://cdn.jsdelivr.net/npm/qr-code-styling@1.6.0-rc.1/lib/qr-code-styling.js';
+      sc.onload = draw;
+      document.head.appendChild(sc);
+    })();
 
     const statusEl = document.getElementById('status');
-    let intervalMs = {intervalSec * 1000};
+    const hintEl = document.getElementById('hint');
+    const restartBtn = document.getElementById('restart');
+    const kitBtn = document.getElementById('gotokit');
+    let intervalMs = initialIntervalMs;
     let stopped = false;
+    let failures = 0;
 
-    async function poll() {{
+    function stop(text, showRestart, showKit) {
+      stopped = true;
+      if (text) statusEl.textContent = text;
+      if (showRestart) restartBtn.hidden = false;
+      if (showKit) kitBtn.hidden = false;
+    }
+
+    async function poll() {
       if (stopped) return;
-      try {{
+      try {
         let url = '/bind/uaflix?action=poll&device_code=' + encodeURIComponent(code);
         if (aesKey) url += '&aesGcmKey=' + encodeURIComponent(aesKey);
         if (accountEmail) url += '&account_email=' + encodeURIComponent(accountEmail);
-        const headers = {{ 'Accept': 'application/json' }};
+        const headers = { 'Accept': 'application/json' };
         if (deviceSecret) headers['X-Device-Secret'] = deviceSecret;
-        const r = await fetch(url, {{ headers: headers }});
+        const r = await fetch(url, { headers: headers, cache: 'no-store' });
+        const ct = r.headers.get('content-type') || '';
+        if (!r.ok || ct.indexOf('application/json') === -1) throw new Error('unexpected response');
         const d = await r.json();
+        failures = 0;
         if (d.poll_interval_seconds) intervalMs = Math.max(3, d.poll_interval_seconds) * 1000;
-        if (d.status === 'ok') {{
-          stopped = true;
-          statusEl.textContent = 'Акаунт успішно прив\'язано! Токен збережено.';
+        if (d.status === 'ok') {
+          let text = "Акаунт успішно прив'язано!";
+          if (d.limit_reached) {
+            text += ' Досягнуто ліміт пристроїв: старі пристрої виведено з акаунта';
+            if (d.signed_out) text += ' (' + d.signed_out + ')';
+            text += '.';
+          }
+          statusEl.textContent = text;
+          hintEl.textContent = "Токени збережено. Прив'язку завершено.";
+          stop(null, false, true);
           return;
-        }}
-        if (d.status === 'expired') {{
-          stopped = true;
-          statusEl.textContent = 'Код прострочено. Оновіть сторінку, щоб отримати новий.';
+        }
+        if (d.status === 'expired') {
+          hintEl.textContent = 'Код діяв обмежений час. Натисніть «Новий код», щоб почати знову.';
+          stop('Код прострочено.', true, false);
           return;
-        }}
-        if (d.status === 'error') {{
+        }
+        if (d.status === 'error') {
           statusEl.textContent = 'Помилка: ' + (d.error || 'невідома');
-        }}
-      }} catch (e) {{}}
+        }
+      } catch (e) {
+        failures++;
+        if (failures >= 5) {
+          hintEl.textContent = "Немає зв'язку із сервером. Перевірте з'єднання або натисніть «Новий код».";
+        }
+      }
       if (!stopped) setTimeout(poll, intervalMs);
-    }}
+    }
 
     setTimeout(poll, intervalMs);
   </script>
 </body>
-</html>";
+</html>
+""";
 
             return Content(html, "text/html; charset=utf-8");
         }
+
+        private ActionResult BindError(string title, string message)
+        {
+            string html = $$"""
+<!doctype html>
+<html lang='uk'>
+<head><meta charset='utf-8'><title>{{HtmlEnc(title)}}</title></head>
+<body style='font-family:sans-serif;max-width:520px;margin:40px auto;padding:20px;'>
+  <h3>{{HtmlEnc(title)}}</h3>
+  <p>{{HtmlEnc(message)}}</p>
+</body>
+</html>
+""";
+            return StatusCode(400, Content(html, "text/html; charset=utf-8"));
+        }
+
+        private static string Js(object value) => System.Text.Json.JsonSerializer.Serialize(value);
+
+        private static string HtmlEnc(string value) => System.Net.WebUtility.HtmlEncode(value ?? string.Empty);
 
         private string ResolveAccountIdentity(string explicitAccountEmail)
         {
