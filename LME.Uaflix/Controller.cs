@@ -48,7 +48,9 @@ namespace LME.Uaflix.Controllers
                 return badInitMsg;
 
             var init = this.init;
-            var auth = new UaflixAuth(init, memoryCache, OnLog, proxyManager);
+            string resolvedAccount = ResolveAccountIdentity(account_email);
+            string resolvedKey = ResolveAesGcmKey(null, resolvedAccount);
+            var auth = new UaflixAuth(init, memoryCache, OnLog, proxyManager, resolvedKey);
             var client = new UaflixV1Client(init, hybridCache, OnLog, proxyManager, httpHydra, auth);
             bool isSeries = serial == 1;
 

@@ -280,7 +280,7 @@ namespace LME.Uaflix
                     }
                 }
 
-                if (resp.response?.StatusCode == HttpStatusCode.OK)
+                if (resp.response?.IsSuccessStatusCode == true)
                     content = resp.content;
                 else if (resp.response != null)
                     _onLog?.Invoke($"[lme_uaflix] HTTP {(int)resp.response.StatusCode} for {url}");
