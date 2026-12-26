@@ -95,6 +95,8 @@ namespace LME.Uaflix.Models
         public string code { get; set; }
         public string verification_uri { get; set; }
         public string verification_url { get; set; }
+        public string verification_uri_complete { get; set; }
+        public string verification_url_complete { get; set; }
         public int? expires_in { get; set; }
         public int? poll_interval_seconds { get; set; }
         public int? interval { get; set; }

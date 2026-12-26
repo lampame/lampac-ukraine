@@ -341,7 +341,13 @@ namespace LME.Uaflix.Controllers
             int intervalSec = start.poll_interval_seconds ?? start.interval ?? 5;
             string verifyUrl = !string.IsNullOrWhiteSpace(start.verification_uri)
                 ? start.verification_uri
-                : (!string.IsNullOrWhiteSpace(start.verification_url) ? start.verification_url : init?.host);
+                : (!string.IsNullOrWhiteSpace(start.verification_url)
+                    ? start.verification_url
+                    : (!string.IsNullOrWhiteSpace(start.verification_uri_complete)
+                        ? start.verification_uri_complete
+                        : (!string.IsNullOrWhiteSpace(start.verification_url_complete)
+                            ? start.verification_url_complete
+                            : init?.host)));
 
             string html = $@"<!doctype html>
 <html lang='uk'>
