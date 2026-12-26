@@ -242,54 +242,61 @@ namespace LME.Uaflix
                 new HeadersModel("Accept", "application/json")
             };
 
+            string accessToken = null;
             if (_auth != null)
             {
-                string accessToken = await _auth.GetAccessTokenAsync();
+                accessToken = await _auth.GetAccessTokenAsync();
                 if (!string.IsNullOrWhiteSpace(accessToken))
                     _auth.ApplyBearerHeader(headers, accessToken);
             }
 
-            string content = null;
-            if (_httpHydra != null)
-            {
-                _onLog?.Invoke($"[lme_uaflix] GET (hydra): {url}");
-                content = await _httpHydra.Get(url, newheaders: headers, statusCodeOK: false);
-                _onLog?.Invoke($"[lme_uaflix] GET (hydra) done: {url} | len={content?.Length ?? 0}");
-            }
-            else
-            {
-                _onLog?.Invoke($"[lme_uaflix] GET (base): {url}");
-                var resp = await Http.BaseGet(_init.cors(url),
-                    headers: headers,
-                    timeoutSeconds: 15,
-                    proxy: _proxyManager?.Get(),
-                    statusCodeOK: false);
+            var (content, unauthorized) = await SendGetAsync(url, headers);
 
-                if (resp.response?.StatusCode == HttpStatusCode.Unauthorized && _auth != null)
+            // 401 / порожня відповідь: один refresh і один retry, без циклів
+            if (_auth != null && (unauthorized || string.IsNullOrWhiteSpace(content)))
+            {
+                string refreshed = await _auth.GetAccessTokenAsync(forceRefresh: true, staleAccessToken: accessToken);
+                if (!string.IsNullOrWhiteSpace(refreshed) && !string.Equals(refreshed, accessToken, StringComparison.Ordinal))
                 {
-                    _onLog?.Invoke($"[lme_uaflix] HTTP 401 for {url}, trying token refresh");
-                    string refreshedToken = await _auth.RefreshTokenAsync();
-                    if (!string.IsNullOrWhiteSpace(refreshedToken))
-                    {
-                        _auth.ApplyBearerHeader(headers, refreshedToken);
-                        resp = await Http.BaseGet(_init.cors(url),
-                            headers: headers,
-                            timeoutSeconds: 15,
-                            proxy: _proxyManager?.Get(),
-                            statusCodeOK: false);
-                    }
+                    _onLog?.Invoke($"[lme_uaflix] GET unauthorized/empty, retry with refreshed token: {url}");
+                    _auth.ApplyBearerHeader(headers, refreshed);
+                    (content, _) = await SendGetAsync(url, headers);
                 }
-
-                if (resp.response?.IsSuccessStatusCode == true)
-                    content = resp.content;
-                else if (resp.response != null)
-                    _onLog?.Invoke($"[lme_uaflix] HTTP {(int)resp.response.StatusCode} for {url}");
             }
 
             if (!string.IsNullOrWhiteSpace(content) && _hybridCache != null)
                 _hybridCache.Set(memKey, content, CacheHelper.CacheTime(ttlMinutes));
 
             return content;
+        }
+
+        private async Task<(string content, bool unauthorized)> SendGetAsync(string url, List<HeadersModel> headers)
+        {
+            if (_httpHydra != null)
+            {
+                _onLog?.Invoke($"[lme_uaflix] GET (hydra): {url}");
+                string hydraContent = await _httpHydra.Get(url, newheaders: headers, statusCodeOK: false);
+                _onLog?.Invoke($"[lme_uaflix] GET (hydra) done: {url} | len={hydraContent?.Length ?? 0}");
+                // hydra не віддає статус-код: порожню відповідь вважаємо потенційним 401
+                return (hydraContent, string.IsNullOrWhiteSpace(hydraContent));
+            }
+
+            _onLog?.Invoke($"[lme_uaflix] GET (base): {url}");
+            var resp = await Http.BaseGet(_init.cors(url),
+                headers: headers,
+                timeoutSeconds: 15,
+                proxy: _proxyManager?.Get(),
+                statusCodeOK: false);
+
+            if (resp.response == null)
+                return (null, false);
+
+            if (resp.response.IsSuccessStatusCode)
+                return (resp.content, false);
+
+            int statusCode = (int)resp.response.StatusCode;
+            _onLog?.Invoke($"[lme_uaflix] HTTP {statusCode} for {url}");
+            return (null, resp.response.StatusCode == HttpStatusCode.Unauthorized);
         }
     }
 }

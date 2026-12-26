@@ -34,16 +34,14 @@ namespace LME.Uaflix
         private readonly IHybridCache _hybridCache;
         private readonly Action<string> _onLog;
         private readonly ProxyManager _proxyManager;
-        private readonly UaflixAuth _auth;
         private readonly HttpHydra _httpHydra;
 
-        public UaflixInvoke(UaflixSettings init, IHybridCache hybridCache, Action<string> onLog, ProxyManager proxyManager, UaflixAuth auth, HttpHydra httpHydra = null)
+        public UaflixInvoke(UaflixSettings init, IHybridCache hybridCache, Action<string> onLog, ProxyManager proxyManager, HttpHydra httpHydra = null)
         {
             _init = init;
             _hybridCache = hybridCache;
             _onLog = onLog;
             _proxyManager = proxyManager;
-            _auth = auth;
             _httpHydra = httpHydra;
         }
 
@@ -80,36 +78,20 @@ namespace LME.Uaflix
                 || searchHtml.Contains("search-results");
         }
 
-        async Task<string> GetHtml(string url, List<HeadersModel> headers, int timeoutSeconds = 15, bool retryOnUnauthorized = true)
+        async Task<string> GetHtml(string url, List<HeadersModel> headers, int timeoutSeconds = 15)
         {
             if (string.IsNullOrWhiteSpace(url))
                 return null;
 
-            bool withAuth = ShouldUseAuth(url);
             var requestHeaders = headers != null ? new List<HeadersModel>(headers) : new List<HeadersModel>();
 
-            if (withAuth && _auth != null)
-            {
-                string cookie = await _auth.GetCookieHeaderAsync();
-                _auth.ApplyCookieHeader(requestHeaders, cookie);
-            }
+            // Легасі DLE-логін видалено: HTML-запити можуть користуватись лише ручним init.cookie
+            if (ShouldUseAuth(url) && !string.IsNullOrWhiteSpace(_init?.cookie))
+                ApplyCookieHeader(requestHeaders, _init.cookie);
 
             if (_httpHydra != null)
             {
                 string content = await _httpHydra.Get(url, newheaders: requestHeaders, statusCodeOK: false);
-
-                if (string.IsNullOrWhiteSpace(content)
-                    && retryOnUnauthorized
-                    && withAuth
-                    && _auth != null
-                    && _auth.CanUseCredentials)
-                {
-                    _onLog($"lme_uaflix: Auth: порожня відповідь для {url}, виконую повторну авторизацію");
-                    string refreshedCookie = await _auth.GetCookieHeaderAsync(forceRefresh: true);
-                    _auth.ApplyCookieHeader(requestHeaders, refreshedCookie);
-                    content = await _httpHydra.Get(url, newheaders: requestHeaders, statusCodeOK: false);
-                }
-
                 return string.IsNullOrWhiteSpace(content) ? null : content;
             }
 
@@ -119,23 +101,6 @@ namespace LME.Uaflix
                 timeoutSeconds: timeoutSeconds,
                 proxy: _proxyManager.Get(),
                 statusCodeOK: false);
-
-            if (response.response?.StatusCode == HttpStatusCode.Forbidden
-                && retryOnUnauthorized
-                && withAuth
-                && _auth != null
-                && _auth.CanUseCredentials)
-            {
-                _onLog($"lme_uaflix: Auth: отримано 403 для {url}, виконую повторну авторизацію");
-                string refreshedCookie = await _auth.GetCookieHeaderAsync(forceRefresh: true);
-                _auth.ApplyCookieHeader(requestHeaders, refreshedCookie);
-
-                response = await Http.BaseGet(requestUrl,
-                    headers: requestHeaders,
-                    timeoutSeconds: timeoutSeconds,
-                    proxy: _proxyManager.Get(),
-                    statusCodeOK: false);
-            }
 
             if (response.response?.StatusCode != HttpStatusCode.OK)
             {
@@ -148,9 +113,18 @@ namespace LME.Uaflix
             return response.content;
         }
 
+        private static void ApplyCookieHeader(List<HeadersModel> headers, string cookie)
+        {
+            if (headers == null || string.IsNullOrWhiteSpace(cookie))
+                return;
+
+            headers.RemoveAll(h => h.name.Equals("Cookie", StringComparison.OrdinalIgnoreCase));
+            headers.Add(new HeadersModel("Cookie", cookie));
+        }
+
         bool ShouldUseAuth(string url)
         {
-            if (_auth == null || string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(_init?.host))
+            if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(_init?.host))
                 return false;
 
             try
@@ -167,7 +141,7 @@ namespace LME.Uaflix
                 return false;
             }
         }
-        
+
         #region Методи для визначення та парсингу різних типів плеєрів
         
         /// <summary>
