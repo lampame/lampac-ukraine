@@ -299,6 +299,11 @@ namespace LME.Uaflix
             headers.Add(new HeadersModel("Authorization", $"Bearer {accessToken}"));
         }
 
+        private static readonly JsonSerializerOptions JsonOptions = new()
+        {
+            PropertyNameCaseInsensitive = true
+        };
+
         public async Task<UaflixDeviceStartResponse> StartDeviceAuthAsync(string deviceName = "Lampac TV")
         {
             try
@@ -331,8 +336,8 @@ namespace LME.Uaflix
                     return null;
                 }
 
-                _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/start status={(int)response.response.StatusCode}");
-                return JsonSerializer.Deserialize<UaflixDeviceStartResponse>(response.content);
+                _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/start status={(int)response.response.StatusCode}, body={response.content}");
+                return JsonSerializer.Deserialize<UaflixDeviceStartResponse>(response.content, JsonOptions);
             }
             catch (Exception ex)
             {
@@ -372,7 +377,8 @@ namespace LME.Uaflix
                 if (response.response == null || string.IsNullOrWhiteSpace(response.content))
                     return null;
 
-                var poll = JsonSerializer.Deserialize<UaflixDevicePollResponse>(response.content);
+                _onLog?.Invoke($"[lme_uaflix] Auth: /auth/device/poll status={(int)response.response.StatusCode}");
+                var poll = JsonSerializer.Deserialize<UaflixDevicePollResponse>(response.content, JsonOptions);
                 if (poll != null && !string.IsNullOrWhiteSpace(poll.access_token))
                     SaveTokens(poll.access_token, poll.refresh_token, poll.expires_in);
 
