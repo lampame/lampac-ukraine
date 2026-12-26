@@ -286,12 +286,15 @@ namespace LME.Uaflix.Controllers
         [HttpGet]
         [Route("bind/uaflix")]
         [Route("lite/lme_uaflix/bind")]
-        public async Task<ActionResult> Bind(string action = null, string device_code = null, string aesGcmKey = null)
+        public async Task<ActionResult> Bind(string action = null, string device_code = null, string aesGcmKey = null, string account_email = null)
         {
-            if (requestInfo == null || !requestInfo.IsLocalIp)
+            string resolvedAccount = ResolveAccountIdentity(account_email);
+            bool hasAccountAuth = !string.IsNullOrWhiteSpace(resolvedAccount);
+
+            if (!hasAccountAuth && (requestInfo == null || !requestInfo.IsLocalIp))
                 return StatusCode(403, "is not local ip");
 
-            string resolvedKey = ResolveAesGcmKey(aesGcmKey);
+            string resolvedKey = ResolveAesGcmKey(aesGcmKey, resolvedAccount);
             if (string.IsNullOrWhiteSpace(resolvedKey))
             {
                 return StatusCode(400, Content(
@@ -352,12 +355,14 @@ namespace LME.Uaflix.Controllers
   <script>
     const code = {System.Text.Json.JsonSerializer.Serialize(start.device_code)};
     const aesKey = {System.Text.Json.JsonSerializer.Serialize(aesGcmKey ?? string.Empty)};
+    const accountEmail = {System.Text.Json.JsonSerializer.Serialize(resolvedAccount ?? string.Empty)};
     const intervalMs = {Math.Max(3, intervalSec) * 1000};
     const statusEl = document.getElementById('status');
     const timer = setInterval(async () => {{
       try {{
         let url = '/bind/uaflix?action=poll&device_code=' + encodeURIComponent(code);
         if (aesKey) url += '&aesGcmKey=' + encodeURIComponent(aesKey);
+        if (accountEmail) url += '&account_email=' + encodeURIComponent(accountEmail);
         const r = await fetch(url);
         const d = await r.json();
         if (d.status === 'ok') {{
@@ -375,7 +380,24 @@ namespace LME.Uaflix.Controllers
             return Content(html, "text/html; charset=utf-8");
         }
 
-        private string ResolveAesGcmKey(string queryKey)
+        private string ResolveAccountIdentity(string explicitAccountEmail)
+        {
+            if (!string.IsNullOrWhiteSpace(explicitAccountEmail))
+                return explicitAccountEmail.Trim();
+
+            if (!string.IsNullOrWhiteSpace(requestInfo?.user_uid))
+                return requestInfo.user_uid.Trim();
+
+            if (HttpContext?.Request?.Query != null && HttpContext.Request.Query.TryGetValue("account_email", out var qEmail) && !string.IsNullOrWhiteSpace(qEmail))
+                return qEmail.ToString().Trim();
+
+            if (HttpContext?.Request?.Cookies != null && HttpContext.Request.Cookies.TryGetValue("account_email", out var cEmail) && !string.IsNullOrWhiteSpace(cEmail))
+                return cEmail.Trim();
+
+            return null;
+        }
+
+        private string ResolveAesGcmKey(string queryKey, string accountIdentity = null)
         {
             string candidate = queryKey;
             if (string.IsNullOrWhiteSpace(candidate) && HttpContext?.Request?.Headers != null
@@ -385,6 +407,9 @@ namespace LME.Uaflix.Controllers
             if (string.IsNullOrWhiteSpace(candidate) && HttpContext?.Request?.Cookies != null
                 && HttpContext.Request.Cookies.TryGetValue("aesgcmkey", out var cookieVal))
                 candidate = cookieVal;
+
+            if (string.IsNullOrWhiteSpace(candidate) && !string.IsNullOrWhiteSpace(accountIdentity))
+                candidate = $"accsdb:{accountIdentity.Trim().ToLowerInvariant()}";
 
             return UaflixBindCrypto.NormalizeKey(candidate);
         }
