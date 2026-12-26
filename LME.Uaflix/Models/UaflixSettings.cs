@@ -20,6 +20,15 @@ namespace LME.Uaflix.Models
 
         public string installation_id { get; set; }
 
+        /// <summary>Ім'я пристрою для device-auth/логіну (за замовчуванням "Lampac TV").</summary>
+        public string device_name { get; set; }
+
+        /// <summary>
+        /// Дозволити падіння на init.conf, якщо bind-сесія недійсна.
+        /// За замовчуванням false: при невалідному bind показуємо помилку/вимогу переприв'язки.
+        /// </summary>
+        public bool allow_init_fallback { get; set; }
+
         public new UaflixSettings Clone()
         {
             return (UaflixSettings)MemberwiseClone();

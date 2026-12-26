@@ -110,10 +110,21 @@ namespace LME.Uaflix.Models
         public string status { get; set; }
         public UaflixTokenPair tokens { get; set; }
         public int? poll_interval_seconds { get; set; }
+        public UaflixDevicesInfo devices { get; set; }
         public string error { get; set; }
 
         public string access_token => tokens?.access_token;
         public string refresh_token => tokens?.refresh_token;
+
+        /// <summary>approved → ok, щоб не ламати наявний фронтенд bind-сторінки.</summary>
+        public string normalizedStatus
+        {
+            get
+            {
+                string value = string.IsNullOrWhiteSpace(status) ? "pending" : status.Trim().ToLowerInvariant();
+                return value == "approved" ? "ok" : value;
+            }
+        }
     }
 
     public sealed class UaflixTokenResponse : UaflixTokenPair

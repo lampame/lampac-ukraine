@@ -6,13 +6,29 @@ using System.Text.Json;
 
 namespace LME.Uaflix
 {
+    /// <summary>
+    /// Персональний bind-запис модуля (аналог Kit-конфігу в Lampac).
+    /// Зберігається зашифрованим AES-GCM ключем із cookie aesgcmkey.
+    /// </summary>
     public sealed class UaflixBindRecord
     {
         public string access_token { get; set; }
         public string refresh_token { get; set; }
         public string installation_id { get; set; }
-        public DateTime expires_at_utc { get; set; }
+        public string device_name { get; set; }
+        public string source { get; set; }
+
+        /// <summary>Дата оновлення токенів (UTC).</summary>
         public DateTime updated_at_utc { get; set; }
+
+        /// <summary>Легасі-поле: збігається з access_expires_at_utc.</summary>
+        public DateTime expires_at_utc { get; set; }
+
+        public DateTime access_expires_at_utc { get; set; }
+        public DateTime refresh_expires_at_utc { get; set; }
+
+        /// <summary>Bind існує, але токени відкликано — потрібна повторна прив'язка.</summary>
+        public bool needs_rebind { get; set; }
     }
 
     public static class UaflixBindCrypto
@@ -86,22 +102,48 @@ namespace LME.Uaflix
             return Encoding.UTF8.GetString(plainBytes);
         }
 
-        public static void SaveRecord(string aesGcmKey, UaflixBindRecord record)
+        /// <summary>Атомарний запис: тимчасовий файл + перейменування.</summary>
+        public static bool SaveRecord(string aesGcmKey, UaflixBindRecord record)
         {
             string normalizedKey = NormalizeKey(aesGcmKey);
             if (normalizedKey == null || record == null)
-                return;
+                return false;
 
             record.updated_at_utc = DateTime.UtcNow;
-            string json = JsonSerializer.Serialize(record);
-            string encrypted = EncryptPayload(normalizedKey, json);
 
-            string path = GetBindFilePath(normalizedKey);
-            string dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrWhiteSpace(dir))
-                Directory.CreateDirectory(dir);
+            try
+            {
+                string json = JsonSerializer.Serialize(record);
+                string encrypted = EncryptPayload(normalizedKey, json);
 
-            File.WriteAllText(path, encrypted, Encoding.UTF8);
+                string path = GetBindFilePath(normalizedKey);
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrWhiteSpace(dir))
+                    Directory.CreateDirectory(dir);
+
+                string tmpPath = $"{path}.{Guid.NewGuid():N}.tmp";
+                try
+                {
+                    File.WriteAllText(tmpPath, encrypted, Encoding.UTF8);
+                    File.Move(tmpPath, path, overwrite: true);
+                    return true;
+                }
+                finally
+                {
+                    try
+                    {
+                        if (File.Exists(tmpPath))
+                            File.Delete(tmpPath);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static UaflixBindRecord TryLoadRecord(string aesGcmKey)
