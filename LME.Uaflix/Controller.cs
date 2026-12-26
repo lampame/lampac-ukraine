@@ -284,7 +284,8 @@ namespace LME.Uaflix.Controllers
         }
 
         [HttpGet]
-        [Route("bind/uaflix")]
+        [Microsoft.AspNetCore.Authorization.AllowAnonymous]
+        [Route("/bind/uaflix")]
         [Route("lite/lme_uaflix/bind")]
         public async Task<ActionResult> Bind(string action = null, string device_code = null, string aesGcmKey = null, string account_email = null)
         {
