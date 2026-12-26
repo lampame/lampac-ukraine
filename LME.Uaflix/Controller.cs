@@ -334,10 +334,13 @@ namespace LME.Uaflix.Controllers
             }
 
             var start = await auth.StartDeviceAuthAsync("Lampac TV");
-            if (start == null || string.IsNullOrWhiteSpace(start.device_code))
+            string authCode = !string.IsNullOrWhiteSpace(start?.code)
+                ? start.code
+                : (!string.IsNullOrWhiteSpace(start?.device_code) ? start.device_code : start?.user_code);
+            if (start == null || string.IsNullOrWhiteSpace(authCode))
                 return Content("<h3>Не вдалося ініціювати авторизацію UAFlix.</h3>", "text/html; charset=utf-8");
 
-            string userCode = !string.IsNullOrWhiteSpace(start.user_code) ? start.user_code : (start.code ?? start.device_code);
+            string userCode = !string.IsNullOrWhiteSpace(start.user_code) ? start.user_code : authCode;
             int intervalSec = start.poll_interval_seconds ?? start.interval ?? 5;
             string verifyUrl = !string.IsNullOrWhiteSpace(start.verification_uri)
                 ? start.verification_uri
@@ -358,7 +361,7 @@ namespace LME.Uaflix.Controllers
   <p>Код пристрою: <strong style='font-size:28px;letter-spacing:2px;'>{userCode}</strong></p>
   <p id='status'>Очікування підтвердження...</p>
   <script>
-    const code = {System.Text.Json.JsonSerializer.Serialize(start.device_code)};
+    const code = {System.Text.Json.JsonSerializer.Serialize(authCode)};
     const aesKey = {System.Text.Json.JsonSerializer.Serialize(aesGcmKey ?? string.Empty)};
     const accountEmail = {System.Text.Json.JsonSerializer.Serialize(resolvedAccount ?? string.Empty)};
     const intervalMs = {Math.Max(3, intervalSec) * 1000};
