@@ -97,7 +97,7 @@ namespace LME.Uaflix.Models
         public int? poll_interval_seconds { get; set; }
     }
 
-    public sealed class UaflixTokenPair
+    public class UaflixTokenPair
     {
         public string access_token { get; set; }
         public string refresh_token { get; set; }

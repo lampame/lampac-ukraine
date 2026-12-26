@@ -27,6 +27,15 @@ namespace LME.Uaflix
         private static readonly ConcurrentDictionary<string, (string accessToken, string refreshToken, DateTime expiresAtUtc)> TokenStore = new();
         private static readonly SemaphoreSlim AuthFileLock = new(1, 1);
 
+        private static readonly ConcurrentDictionary<string, DeviceAuthSession> DeviceAuthSessions = new();
+
+        private sealed class DeviceAuthSession
+        {
+            public string code;
+            public string deviceSecret;
+            public DateTime expiresAtUtc;
+        }
+
         private readonly UaflixSettings _init;
         private readonly IMemoryCache _memoryCache;
         private readonly Action<string> _onLog;
