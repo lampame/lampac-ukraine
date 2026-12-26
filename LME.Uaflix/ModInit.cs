@@ -19,7 +19,7 @@ namespace LME.Uaflix
 {
     public class ModInit : IModuleLoaded
     {
-        public static double Version => 6.3;
+        public static double Version => 6.2;
 
         public static UaflixSettings UaFlix;
 
