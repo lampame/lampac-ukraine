@@ -286,13 +286,35 @@ namespace LME.Uaflix.Controllers
         [HttpGet]
         [Route("bind/uaflix")]
         [Route("lite/lme_uaflix/bind")]
-        public async Task<ActionResult> Bind(string action = null, string device_code = null)
+        public async Task<ActionResult> Bind(string action = null, string device_code = null, string aesGcmKey = null)
         {
             if (requestInfo == null || !requestInfo.IsLocalIp)
                 return StatusCode(403, "is not local ip");
 
+            string resolvedKey = ResolveAesGcmKey(aesGcmKey);
+            if (string.IsNullOrWhiteSpace(resolvedKey))
+            {
+                return StatusCode(400, Content(
+                    "<!doctype html><html lang='uk'><head><meta charset='utf-8'><title>Помилка прив'язки UAFlix</title></head>" +
+                    "<body style='font-family:sans-serif;max-width:520px;margin:40px auto;padding:20px;'>" +
+                    "<h3>Відсутній параметр aesGcmKey</h3>" +
+                    "<p>Відкрийте <code>/kit</code> та увійдіть знову, після чого повторіть прив'язку UAFlix.</p>" +
+                    "</body></html>",
+                    "text/html; charset=utf-8"));
+            }
+
+            if (string.IsNullOrWhiteSpace(HttpContext.Request.Cookies["aesgcmkey"]))
+            {
+                HttpContext.Response.Cookies.Append("aesgcmkey", resolvedKey, new Microsoft.AspNetCore.Http.CookieOptions
+                {
+                    HttpOnly = true,
+                    SameSite = Microsoft.AspNetCore.Http.SameSiteMode.Lax,
+                    Path = "/"
+                });
+            }
+
             var init = this.init;
-            var auth = new UaflixAuth(init, memoryCache, OnLog, proxyManager);
+            var auth = new UaflixAuth(init, memoryCache, OnLog, proxyManager, resolvedKey);
 
             if (string.Equals(action, "poll", StringComparison.OrdinalIgnoreCase))
             {
@@ -329,14 +351,17 @@ namespace LME.Uaflix.Controllers
   <p id='status'>Очікування підтвердження...</p>
   <script>
     const code = {System.Text.Json.JsonSerializer.Serialize(start.device_code)};
+    const aesKey = {System.Text.Json.JsonSerializer.Serialize(aesGcmKey ?? string.Empty)};
     const intervalMs = {Math.Max(3, intervalSec) * 1000};
     const statusEl = document.getElementById('status');
     const timer = setInterval(async () => {{
       try {{
-        const r = await fetch('/bind/uaflix?action=poll&device_code=' + encodeURIComponent(code));
+        let url = '/bind/uaflix?action=poll&device_code=' + encodeURIComponent(code);
+        if (aesKey) url += '&aesGcmKey=' + encodeURIComponent(aesKey);
+        const r = await fetch(url);
         const d = await r.json();
         if (d.status === 'ok') {{
-          statusEl.textContent = 'Акаунт успішно прив\'язано! Токен збережено в пам\'яті сервера.';
+          statusEl.textContent = 'Акаунт успішно прив\'язано! Токен зашифровано та збережено.';
           clearInterval(timer);
         }} else if (d.error) {{
           statusEl.textContent = 'Помилка: ' + d.error;
@@ -348,6 +373,20 @@ namespace LME.Uaflix.Controllers
 </html>";
 
             return Content(html, "text/html; charset=utf-8");
+        }
+
+        private string ResolveAesGcmKey(string queryKey)
+        {
+            string candidate = queryKey;
+            if (string.IsNullOrWhiteSpace(candidate) && HttpContext?.Request?.Headers != null
+                && HttpContext.Request.Headers.TryGetValue("X-Kit-AesGcm", out var headerVal))
+                candidate = headerVal.ToString();
+
+            if (string.IsNullOrWhiteSpace(candidate) && HttpContext?.Request?.Cookies != null
+                && HttpContext.Request.Cookies.TryGetValue("aesgcmkey", out var cookieVal))
+                candidate = cookieVal;
+
+            return UaflixBindCrypto.NormalizeKey(candidate);
         }
 
         private string BuildStreamUrl(OnlinesSettings init, string streamLink)

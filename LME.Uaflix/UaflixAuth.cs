@@ -30,13 +30,15 @@ namespace LME.Uaflix
         private readonly IMemoryCache _memoryCache;
         private readonly Action<string> _onLog;
         private readonly ProxyManager _proxyManager;
+        private readonly string _aesGcmKey;
 
-        public UaflixAuth(UaflixSettings init, IMemoryCache memoryCache, Action<string> onLog, ProxyManager proxyManager)
+        public UaflixAuth(UaflixSettings init, IMemoryCache memoryCache, Action<string> onLog, ProxyManager proxyManager, string aesGcmKey = null)
         {
             _init = init;
             _memoryCache = memoryCache;
             _onLog = onLog;
             _proxyManager = proxyManager;
+            _aesGcmKey = UaflixBindCrypto.NormalizeKey(aesGcmKey);
         }
 
         public bool CanUseCredentials => !string.IsNullOrWhiteSpace(_init?.login) && !string.IsNullOrWhiteSpace(_init?.passwd);
@@ -45,7 +47,16 @@ namespace LME.Uaflix
             ? DefaultApiBaseUrl
             : _init.apihost.TrimEnd('/');
 
-        private string TokenKey => $"{ApiBaseUrl}|{_init?.installation_id ?? "default"}";
+        private string TokenKey
+        {
+            get
+            {
+                string scope = _aesGcmKey != null
+                    ? $"kit:{UaflixBindCrypto.ComputeKeyMd5(_aesGcmKey)}"
+                    : (_init?.installation_id ?? "default");
+                return $"{ApiBaseUrl}|{scope}";
+            }
+        }
 
         private string GetCacheKeyHash()
         {
@@ -113,6 +124,25 @@ namespace LME.Uaflix
                 }
             }
 
+            if (_aesGcmKey != null)
+            {
+                var bound = UaflixBindCrypto.TryLoadRecord(_aesGcmKey);
+                if (bound != null && (!string.IsNullOrWhiteSpace(bound.access_token) || !string.IsNullOrWhiteSpace(bound.refresh_token)))
+                {
+                    DateTime exp = bound.expires_at_utc == default ? DateTime.MinValue : bound.expires_at_utc.ToUniversalTime();
+                    TokenStore[TokenKey] = (bound.access_token, bound.refresh_token, exp);
+                    if (!forceRefresh && !string.IsNullOrWhiteSpace(bound.access_token) && exp > DateTime.UtcNow.AddMinutes(1))
+                        return bound.access_token;
+
+                    if (!string.IsNullOrWhiteSpace(bound.refresh_token))
+                    {
+                        var refreshed = await RefreshTokenAsync(bound.refresh_token);
+                        if (!string.IsNullOrWhiteSpace(refreshed))
+                            return refreshed;
+                    }
+                }
+            }
+
             if (TryLoadTokensFromDisk(out var diskAccess, out var diskRefresh, out var diskExpires))
             {
                 TokenStore[TokenKey] = (diskAccess, diskRefresh, diskExpires);
@@ -166,6 +196,29 @@ namespace LME.Uaflix
             }
 
             SaveTokensToDisk(accessToken, refreshToken, expiresAtUtc);
+
+            if (_aesGcmKey != null)
+            {
+                try
+                {
+                    AuthFileLock.Wait();
+                    UaflixBindCrypto.SaveRecord(_aesGcmKey, new UaflixBindRecord
+                    {
+                        access_token = accessToken,
+                        refresh_token = refreshToken,
+                        installation_id = _init?.installation_id,
+                        expires_at_utc = expiresAtUtc
+                    });
+                }
+                catch (Exception ex)
+                {
+                    _onLog?.Invoke($"[lme_uaflix] Auth: помилка запису aesGcmKey bind - {ex.Message}");
+                }
+                finally
+                {
+                    AuthFileLock.Release();
+                }
+            }
         }
 
         private bool TryLoadTokensFromDisk(out string accessToken, out string refreshToken, out DateTime expiresAtUtc)
